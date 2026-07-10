@@ -1,0 +1,257 @@
+import AppKit
+import Foundation
+import ZIPFoundation
+
+public struct OOXMLPackage: @unchecked Sendable {
+    public static let mainDocumentPath = "word/document.xml"
+
+    public let originalData: Data
+    public private(set) var parts: [String: Data]
+
+    public init(data: Data) throws {
+        let archive: Archive
+        do {
+            archive = try Archive(data: data, accessMode: .read, pathEncoding: nil)
+        } catch {
+            throw OOXMLPackageError.invalidPackage
+        }
+
+        var loaded: [String: Data] = [:]
+        for entry in archive where entry.type == .file {
+            var value = Data()
+            _ = try archive.extract(entry) { chunk in
+                value.append(chunk)
+            }
+            loaded[entry.path] = value
+        }
+
+        guard loaded[Self.mainDocumentPath] != nil else {
+            throw OOXMLPackageError.missingMainDocument
+        }
+        originalData = data
+        parts = loaded
+    }
+
+    public func compatibilityReport(editorText: String) -> OOXMLCompatibilityReport {
+        guard let mainData = parts[Self.mainDocumentPath],
+              let document = try? OOXMLDocumentXML(data: mainData) else {
+            return OOXMLCompatibilityReport(
+                mode: .preserveOnly,
+                issues: [
+                    OOXMLCompatibilityIssue(
+                        id: "document-xml",
+                        severity: .warning,
+                        title: "Не удалось разобрать основной документ",
+                        detail: "Исходный пакет можно сохранить, но точечное редактирование отключено."
+                    )
+                ]
+            )
+        }
+
+        let mode: OOXMLCompatibilityReport.EditingMode =
+            document.paragraphTexts == OOXMLDocumentXML.editorParagraphTexts(editorText)
+            ? .lossless
+            : .preserveOnly
+
+        return OOXMLCompatibilityReport(mode: mode, issues: detectedFeatures())
+    }
+
+    public func imageCatalog() throws -> [OOXMLImageDescriptor] {
+        try OOXMLImageCatalog.read(parts: parts)
+    }
+
+    /// Enriches Apple's text projection with stable OOXML drawing markers. Inline
+    /// images become real NSTextAttachments; floating/header/footer images keep
+    /// their geometry in descriptors and are rendered by the page view layer.
+    public func editorProjection(from base: NSAttributedString) throws -> OOXMLEditorProjection {
+        guard let mainData = parts[Self.mainDocumentPath] else {
+            throw OOXMLPackageError.missingMainDocument
+        }
+        let document = try OOXMLDocumentXML(data: mainData)
+        let baseParagraphs = OOXMLDocumentXML.editorParagraphTexts(base.string)
+        guard baseParagraphs == document.plainParagraphTexts || baseParagraphs == document.paragraphTexts else {
+            throw OOXMLPackageError.unsafeTextMapping
+        }
+
+        let mutable = NSMutableAttributedString(attributedString: base)
+        // Some OS versions import inline drawings while others discard them. We
+        // normalize both paths and install our own stable attachments.
+        let existingObjectRanges = (0..<mutable.length).compactMap { location -> NSRange? in
+            (mutable.string as NSString).character(at: location) == 0xFFFC
+                ? NSRange(location: location, length: 1)
+                : nil
+        }
+        for range in existingObjectRanges.reversed() {
+            mutable.deleteCharacters(in: range)
+        }
+
+        var images = try imageCatalog()
+        let mainIndices = images.indices.filter { images[$0].paragraphIndex != nil }
+            .sorted {
+                let lhs = images[$0]
+                let rhs = images[$1]
+                if lhs.paragraphIndex != rhs.paragraphIndex {
+                    return (lhs.paragraphIndex ?? 0) < (rhs.paragraphIndex ?? 0)
+                }
+                if lhs.offsetInParagraphUTF16 != rhs.offsetInParagraphUTF16 {
+                    return lhs.offsetInParagraphUTF16 < rhs.offsetInParagraphUTF16
+                }
+                return $0 < $1
+            }
+
+        var paragraphStarts: [Int] = []
+        var cursor = 0
+        for (index, paragraph) in document.plainParagraphTexts.enumerated() {
+            paragraphStarts.append(cursor)
+            cursor += (paragraph as NSString).length
+            if index < document.plainParagraphTexts.count - 1 { cursor += 1 }
+        }
+
+        var insertions: [(imageIndex: Int, baseLocation: Int, finalLocation: Int)] = []
+        for (ordinal, imageIndex) in mainIndices.enumerated() {
+            let image = images[imageIndex]
+            guard let paragraphIndex = image.paragraphIndex,
+                  paragraphStarts.indices.contains(paragraphIndex) else { continue }
+            let baseLocation = paragraphStarts[paragraphIndex] + image.offsetInParagraphUTF16
+            insertions.append((imageIndex, baseLocation, baseLocation + ordinal))
+            images[imageIndex] = image.withEditorLocation(baseLocation + ordinal)
+        }
+
+        for insertion in insertions.reversed() {
+            let image = images[insertion.imageIndex]
+            let attachment = NSTextAttachment()
+            switch image.placement {
+            case .inline:
+                attachment.image = image.image ?? Self.imagePlaceholder(for: image)
+                attachment.bounds = CGRect(
+                    x: 0,
+                    y: 0,
+                    width: max(1, image.widthPoints),
+                    height: max(1, image.heightPoints)
+                )
+            default:
+                // The page overlay displays floating objects. The tiny protected
+                // attachment keeps their anchor stable inside the text model.
+                attachment.bounds = CGRect(x: 0, y: 0, width: 0.1, height: 0.1)
+            }
+            let value = NSMutableAttributedString(attachment: attachment)
+            value.addAttribute(
+                .ooxmlDrawingID,
+                value: image.id,
+                range: NSRange(location: 0, length: value.length)
+            )
+            mutable.insert(value, at: min(insertion.baseLocation, mutable.length))
+        }
+
+        return OOXMLEditorProjection(attributedString: mutable, images: images)
+    }
+
+    public func applying(
+        original: OOXMLEditorSnapshot,
+        edited: OOXMLEditorSnapshot
+    ) throws -> Data {
+        guard original != edited else { return originalData }
+        guard let mainData = parts[Self.mainDocumentPath] else {
+            throw OOXMLPackageError.missingMainDocument
+        }
+
+        let document = try OOXMLDocumentXML(data: mainData)
+        var updatedParts = parts
+        updatedParts[Self.mainDocumentPath] = try document.applying(original: original, edited: edited)
+        return try Self.createArchive(parts: updatedParts)
+    }
+
+    /// Runs the XML mapping and structural safety checks without rebuilding the
+    /// complete ZIP. Intended for a debounced editor preflight.
+    public func validate(
+        original: OOXMLEditorSnapshot,
+        edited: OOXMLEditorSnapshot
+    ) throws {
+        guard original != edited else { return }
+        guard let mainData = parts[Self.mainDocumentPath] else {
+            throw OOXMLPackageError.missingMainDocument
+        }
+        let document = try OOXMLDocumentXML(data: mainData)
+        _ = try document.applying(original: original, edited: edited)
+    }
+
+    private func detectedFeatures() -> [OOXMLCompatibilityIssue] {
+        let rules: [(id: String, path: String?, needle: String, title: String, detail: String)] = [
+            ("headers", nil, "word/header", "Колонтитулы", "Колонтитулы сохраняются без изменений и пока не редактируются на холсте."),
+            ("footers", nil, "word/footer", "Нижние колонтитулы", "Нижние колонтитулы сохраняются без изменений и пока не редактируются на холсте."),
+            ("footnotes", "word/footnotes.xml", "", "Сноски", "Сноски сохраняются в пакете; их отдельный редактор ещё не подключён."),
+            ("comments", "word/comments.xml", "", "Комментарии", "Комментарии сохраняются, но пока не отображаются в интерфейсе."),
+            ("drawings", Self.mainDocumentPath, "<w:drawing", "Изображения", "Изображения читаются из DrawingML; неподдерживаемые форматы показываются точными заглушками."),
+            ("math", Self.mainDocumentPath, "<m:oMath", "Формулы", "Формулы сохраняются как исходный OOXML и пока не редактируются."),
+            ("tracked-changes", Self.mainDocumentPath, "<w:ins", "Исправления", "Существующие исправления сохраняются; принятие и отклонение ещё не подключено."),
+            ("content-controls", Self.mainDocumentPath, "<w:sdt", "Поля документа", "Content Controls сохраняются; визуальное управление ими будет добавлено отдельно."),
+            ("tables", Self.mainDocumentPath, "<w:tbl", "Таблицы", "Таблицы сохраняются, но сложная структура может отображаться упрощённо.")
+        ]
+
+        return rules.compactMap { rule in
+            let found: Bool
+            if let path = rule.path {
+                if rule.needle.isEmpty {
+                    found = parts[path] != nil
+                } else {
+                    found = parts[path].flatMap { String(data: $0, encoding: .utf8) }?.contains(rule.needle) == true
+                }
+            } else {
+                found = parts.keys.contains { $0.hasPrefix(rule.needle) && $0.hasSuffix(".xml") }
+            }
+            guard found else { return nil }
+            return OOXMLCompatibilityIssue(
+                id: rule.id,
+                severity: .information,
+                title: rule.title,
+                detail: rule.detail
+            )
+        }
+    }
+
+    private static func imagePlaceholder(for descriptor: OOXMLImageDescriptor) -> NSImage {
+        let size = NSSize(
+            width: min(max(descriptor.widthPoints, 60), 360),
+            height: min(max(descriptor.heightPoints, 40), 240)
+        )
+        let image = NSImage(size: size)
+        image.lockFocus()
+        NSColor.controlBackgroundColor.setFill()
+        NSBezierPath(rect: NSRect(origin: .zero, size: size)).fill()
+        NSColor.separatorColor.setStroke()
+        NSBezierPath(rect: NSRect(origin: .zero, size: size)).stroke()
+        let title = descriptor.name ?? "Изображение"
+        let text = "🖼  \(title)\n\(Int(descriptor.widthPoints)) × \(Int(descriptor.heightPoints)) pt"
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11),
+            .foregroundColor: NSColor.secondaryLabelColor
+        ]
+        let textSize = text.size(withAttributes: attributes)
+        text.draw(
+            at: NSPoint(x: max(8, (size.width - textSize.width) / 2), y: max(8, (size.height - textSize.height) / 2)),
+            withAttributes: attributes
+        )
+        image.unlockFocus()
+        return image
+    }
+
+    static func createArchive(parts: [String: Data]) throws -> Data {
+        let archive = try Archive(accessMode: .create)
+        for path in parts.keys.sorted() {
+            guard let data = parts[path] else { continue }
+            try archive.addEntry(
+                with: path,
+                type: .file,
+                uncompressedSize: Int64(data.count),
+                compressionMethod: .deflate,
+                provider: { position, size in
+                    let lower = Int(position)
+                    let upper = min(lower + size, data.count)
+                    return data.subdata(in: lower..<upper)
+                }
+            )
+        }
+        guard let data = archive.data else { throw OOXMLPackageError.invalidPackage }
+        return data
+    }
+}

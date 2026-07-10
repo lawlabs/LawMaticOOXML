@@ -1,0 +1,402 @@
+import AppKit
+import Foundation
+import Testing
+import ZIPFoundation
+@testable import LawMaticOOXML
+
+@Suite("Lossless DOCX round trip")
+struct OOXMLPackageTests {
+    @Test("An untouched document returns its original bytes")
+    func untouchedDocumentIsByteIdentical() throws {
+        let source = try fixtureDOCX(textRuns: ["Hello", " world"])
+        let package = try OOXMLPackage(data: source)
+        let attributed = NSAttributedString(string: "Hello world\n")
+        let snapshot = OOXMLEditorSnapshot(attributedString: attributed)
+
+        let result = try package.applying(original: snapshot, edited: snapshot)
+
+        #expect(result == source)
+    }
+
+    @Test("Text changes retain unrelated package parts")
+    func textEditPreservesUnrelatedParts() throws {
+        let source = try fixtureDOCX(
+            textRuns: ["Hello", " world"],
+            runProperties: "<w:rPr><w:rStyle w:val=\"LegalBody\"/></w:rPr>"
+        )
+        let package = try OOXMLPackage(data: source)
+        let original = OOXMLEditorSnapshot(attributedString: NSAttributedString(string: "Hello world\n"))
+        let edited = OOXMLEditorSnapshot(attributedString: NSAttributedString(string: "Hello legal world\n"))
+
+        let result = try package.applying(original: original, edited: edited)
+        let updated = try OOXMLPackage(data: result)
+
+        #expect(updated.parts["customXml/item1.xml"] == Data("<private>mapping</private>".utf8))
+        let documentXML = try #require(updated.parts[OOXMLPackage.mainDocumentPath])
+        let xml = String(decoding: documentXML, as: UTF8.self)
+        #expect(xml.contains("legal"))
+        #expect(xml.contains("LegalBody"))
+    }
+
+    @Test("A real formatting edit is written to run properties")
+    func formattingEditUpdatesRunProperties() throws {
+        let source = try fixtureDOCX(textRuns: ["Hello"])
+        let package = try OOXMLPackage(data: source)
+        let originalValue = NSAttributedString(string: "Hello\n")
+        let editedValue = NSMutableAttributedString(attributedString: originalValue)
+        editedValue.addAttribute(.font, value: NSFont.boldSystemFont(ofSize: 13), range: NSRange(location: 0, length: 5))
+
+        let result = try package.applying(
+            original: OOXMLEditorSnapshot(attributedString: originalValue),
+            edited: OOXMLEditorSnapshot(attributedString: editedValue)
+        )
+        let updated = try OOXMLPackage(data: result)
+        let documentXML = try #require(updated.parts[OOXMLPackage.mainDocumentPath])
+
+        #expect(String(decoding: documentXML, as: UTF8.self).contains("<w:b"))
+    }
+
+    @Test("Complex elements are reported but retained")
+    func compatibilityReport() throws {
+        let source = try fixtureDOCX(textRuns: ["Hello"], extraBody: "<m:oMath><m:r/></m:oMath>")
+        let package = try OOXMLPackage(data: source)
+
+        let report = package.compatibilityReport(editorText: "Hello\n")
+
+        #expect(report.mode == .lossless)
+        #expect(report.issues.contains { $0.id == "math" })
+    }
+
+    @Test("Enter splits a paragraph and retains paragraph properties")
+    func splitParagraph() throws {
+        let source = try fixtureDOCXParagraphs(
+            ["AlphaBeta"],
+            paragraphProperties: "<w:pPr><w:pStyle w:val=\"LegalBody\"/></w:pPr>"
+        )
+        let package = try OOXMLPackage(data: source)
+        let original = OOXMLEditorSnapshot(attributedString: NSAttributedString(string: "AlphaBeta\n"))
+        let edited = OOXMLEditorSnapshot(attributedString: NSAttributedString(string: "Alpha\nBeta\n"))
+
+        let result = try package.applying(original: original, edited: edited)
+        let updated = try OOXMLPackage(data: result)
+        let xml = String(decoding: try #require(updated.parts[OOXMLPackage.mainDocumentPath]), as: UTF8.self)
+
+        #expect(updated.compatibilityReport(editorText: "Alpha\nBeta\n").mode == .lossless)
+        #expect(xml.components(separatedBy: "LegalBody").count - 1 == 2)
+        #expect(updated.parts["customXml/item1.xml"] == Data("<private>mapping</private>".utf8))
+    }
+
+    @Test("Enter inserts an empty paragraph between existing paragraphs")
+    func insertEmptyParagraph() throws {
+        let source = try fixtureDOCXParagraphs(["First", "Second"])
+        let package = try OOXMLPackage(data: source)
+        let original = OOXMLEditorSnapshot(attributedString: NSAttributedString(string: "First\nSecond\n"))
+        let edited = OOXMLEditorSnapshot(attributedString: NSAttributedString(string: "First\n\nSecond\n"))
+
+        let result = try package.applying(original: original, edited: edited)
+        let updated = try OOXMLPackage(data: result)
+
+        #expect(updated.compatibilityReport(editorText: "First\n\nSecond\n").mode == .lossless)
+    }
+
+    @Test("Backspace merges adjacent simple paragraphs")
+    func mergeParagraphs() throws {
+        let source = try fixtureDOCXParagraphs(["First", "Second"])
+        let package = try OOXMLPackage(data: source)
+        let original = OOXMLEditorSnapshot(attributedString: NSAttributedString(string: "First\nSecond\n"))
+        let edited = OOXMLEditorSnapshot(attributedString: NSAttributedString(string: "FirstSecond\n"))
+
+        let result = try package.applying(original: original, edited: edited)
+        let updated = try OOXMLPackage(data: result)
+
+        #expect(updated.compatibilityReport(editorText: "FirstSecond\n").mode == .lossless)
+    }
+
+    @Test("A paragraph with a formula is not structurally rebuilt")
+    func complexParagraphSplitIsBlocked() throws {
+        let source = try fixtureDOCXParagraphs(["Formula"], extraInFirst: "<m:oMath><m:r/></m:oMath>")
+        let package = try OOXMLPackage(data: source)
+        let original = OOXMLEditorSnapshot(attributedString: NSAttributedString(string: "Formula\n"))
+        let edited = OOXMLEditorSnapshot(attributedString: NSAttributedString(string: "For\nmula\n"))
+
+        do {
+            _ = try package.applying(original: original, edited: edited)
+            Issue.record("A complex paragraph was rebuilt instead of being protected")
+        } catch let error as OOXMLPackageError {
+            #expect(error == .unsafeStructuralParagraphEdit)
+        }
+    }
+
+    @Test("Drawing relationships, media, size and position are projected")
+    func imageCatalogAndProjection() throws {
+        let source = try fixtureDOCXWithImages()
+        let package = try OOXMLPackage(data: source)
+
+        let projection = try package.editorProjection(
+            from: NSAttributedString(string: "BeforeAfter\n")
+        )
+
+        #expect(projection.images.count == 2)
+        let floating = try #require(projection.images.first { $0.placement == .floating })
+        #expect(floating.mediaPath == "word/media/image1.png")
+        #expect(abs(floating.widthPoints - 200) < 0.01)
+        #expect(abs(floating.heightPoints - 100) < 0.01)
+        #expect(floating.horizontalPosition?.relativeFrom == "page")
+        #expect(floating.horizontalPosition?.offsetPoints == 100)
+        #expect(floating.wrapMode == .square)
+        #expect(floating.imageData != nil)
+        #expect(projection.attributedString.string == "Before\u{FFFC}After\n")
+        #expect(
+            projection.attributedString.attribute(
+                .ooxmlDrawingID,
+                at: 6,
+                effectiveRange: nil
+            ) as? String == floating.id
+        )
+
+        let header = try #require(projection.images.first { $0.placement == .headerInline })
+        #expect(header.editorUTF16Location == nil)
+        #expect(header.mediaPath == "word/media/image2.png")
+    }
+
+    @Test("Text edits around a drawing preserve DrawingML and media")
+    func textEditAroundImage() throws {
+        let source = try fixtureDOCXWithImages()
+        let package = try OOXMLPackage(data: source)
+        let projection = try package.editorProjection(from: NSAttributedString(string: "BeforeAfter\n"))
+        let edited = NSMutableAttributedString(attributedString: projection.attributedString)
+        edited.insert(NSAttributedString(string: "X"), at: 0)
+
+        let result = try package.applying(
+            original: OOXMLEditorSnapshot(attributedString: projection.attributedString),
+            edited: OOXMLEditorSnapshot(attributedString: edited)
+        )
+        let updated = try OOXMLPackage(data: result)
+        let xml = String(decoding: try #require(updated.parts[OOXMLPackage.mainDocumentPath]), as: UTF8.self)
+
+        #expect(xml.contains("<w:drawing"))
+        #expect(xml.contains("XBefore"))
+        #expect(!xml.contains("\u{FFFC}"))
+        #expect(updated.parts["word/media/image1.png"] != nil)
+        #expect(updated.parts["word/header1.xml"] == package.parts["word/header1.xml"])
+    }
+
+    @Test("Inserting an image creates media, relationship, content type and inline DrawingML")
+    func insertInlineImage() throws {
+        let source = try fixtureDOCX(textRuns: ["Hello"])
+        let package = try OOXMLPackage(data: source)
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z1KkAAAAASUVORK5CYII=")!
+
+        let result = try package.insertingInlineImage(
+            data: png,
+            fileExtension: "png",
+            widthPoints: 120,
+            heightPoints: 60,
+            atEditorUTF16Location: 2,
+            editorText: "Hello\n",
+            name: "Evidence"
+        )
+        let updated = try OOXMLPackage(data: result)
+        let images = try updated.imageCatalog()
+        let xml = String(decoding: try #require(updated.parts[OOXMLPackage.mainDocumentPath]), as: UTF8.self)
+        let rels = String(decoding: try #require(updated.parts["word/_rels/document.xml.rels"]), as: UTF8.self)
+        let types = String(decoding: try #require(updated.parts["[Content_Types].xml"]), as: UTF8.self)
+
+        #expect(images.count == 1)
+        #expect(images[0].placement == .inline)
+        #expect(abs(images[0].widthPoints - 120) < 0.01)
+        #expect(updated.parts["word/media/image1.png"] == png)
+        #expect(xml.contains("<wp:inline"))
+        #expect(xml.contains("Evidence"))
+        #expect(rels.contains("relationships/image"))
+        #expect(types.contains("image/png"))
+        let projection = try updated.editorProjection(from: NSAttributedString(string: "Hello\n"))
+        #expect(projection.attributedString.string == "He\u{FFFC}llo\n")
+    }
+
+    @Test("Resize, move and replace update the existing DrawingML object")
+    func updateFloatingImage() throws {
+        let source = try fixtureDOCXWithImages()
+        let package = try OOXMLPackage(data: source)
+        let descriptor = try #require(try package.imageCatalog().first { $0.placement == .floating })
+        let replacement = Data([0x89, 0x50, 0x4E, 0x47])
+
+        let resizedData = try package.updatingImage(
+            id: descriptor.id,
+            widthPoints: 300,
+            heightPoints: 150,
+            replacementData: replacement
+        )
+        let resized = try OOXMLPackage(data: resizedData)
+        let resizedDescriptor = try #require(try resized.imageCatalog().first { $0.id == descriptor.id })
+        #expect(abs(resizedDescriptor.widthPoints - 300) < 0.01)
+        #expect(abs(resizedDescriptor.heightPoints - 150) < 0.01)
+        #expect(resized.parts["word/media/image1.png"] == replacement)
+
+        let movedData = try resized.movingFloatingImage(
+            id: descriptor.id,
+            pageXPoints: 50,
+            pageYPoints: 70
+        )
+        let moved = try OOXMLPackage(data: movedData)
+        let movedDescriptor = try #require(try moved.imageCatalog().first { $0.id == descriptor.id })
+        #expect(abs((movedDescriptor.horizontalPosition?.offsetPoints ?? 0) - 50) < 0.01)
+        #expect(abs((movedDescriptor.verticalPosition?.offsetPoints ?? 0) - 70) < 0.01)
+        #expect(movedDescriptor.horizontalPosition?.relativeFrom == "page")
+    }
+
+    @Test("Deleting a drawing removes only its unused relationship and media")
+    func deleteImage() throws {
+        let source = try fixtureDOCXWithImages()
+        let package = try OOXMLPackage(data: source)
+        let bodyImage = try #require(try package.imageCatalog().first { $0.placement == .floating })
+
+        let result = try package.removingImage(id: bodyImage.id)
+        let updated = try OOXMLPackage(data: result)
+        let catalog = try updated.imageCatalog()
+        let documentXML = String(decoding: try #require(updated.parts[OOXMLPackage.mainDocumentPath]), as: UTF8.self)
+        let rels = String(decoding: try #require(updated.parts["word/_rels/document.xml.rels"]), as: UTF8.self)
+
+        #expect(!catalog.contains { $0.id == bodyImage.id })
+        #expect(catalog.contains { $0.placement == .headerInline })
+        #expect(updated.parts["word/media/image1.png"] == nil)
+        #expect(updated.parts["word/media/image2.png"] != nil)
+        #expect(!documentXML.contains("Body image"))
+        #expect(!rels.contains("rId5"))
+    }
+
+    @Test("The image fixture remains importable by AppKit")
+    func imageFixtureIsARealDOCX() throws {
+        let source = try fixtureDOCXWithImages()
+        let attributed = try NSAttributedString(
+            data: source,
+            options: [.documentType: NSAttributedString.DocumentType.officeOpenXML],
+            documentAttributes: nil
+        )
+        #expect(attributed.string.contains("Before"))
+        #expect(attributed.string.contains("After"))
+    }
+
+    private func fixtureDOCX(
+        textRuns: [String],
+        extraBody: String = "",
+        runProperties: String = ""
+    ) throws -> Data {
+        let archive = try Archive(accessMode: .create)
+        let document = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+          <w:body><w:p>\(textRuns.map { "<w:r>\(runProperties)<w:t xml:space=\"preserve\">\($0)</w:t></w:r>" }.joined())\(extraBody)</w:p><w:sectPr/></w:body>
+        </w:document>
+        """
+        let parts: [String: Data] = [
+            "[Content_Types].xml": Data("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>".utf8),
+            "word/document.xml": Data(document.utf8),
+            "customXml/item1.xml": Data("<private>mapping</private>".utf8)
+        ]
+        for (path, data) in parts {
+            try archive.addEntry(
+                with: path,
+                type: .file,
+                uncompressedSize: Int64(data.count),
+                provider: { position, size in
+                    let start = Int(position)
+                    return data.subdata(in: start..<min(start + size, data.count))
+                }
+            )
+        }
+        return try #require(archive.data)
+    }
+
+    private func fixtureDOCXParagraphs(
+        _ paragraphs: [String],
+        paragraphProperties: String = "",
+        extraInFirst: String = ""
+    ) throws -> Data {
+        let archive = try Archive(accessMode: .create)
+        let body = paragraphs.enumerated().map { index, text in
+            "<w:p>\(paragraphProperties)<w:r><w:t>\(text)</w:t></w:r>\(index == 0 ? extraInFirst : "")</w:p>"
+        }.joined()
+        let document = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+          <w:body>\(body)<w:sectPr/></w:body>
+        </w:document>
+        """
+        let parts: [String: Data] = [
+            "[Content_Types].xml": Data("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>".utf8),
+            "word/document.xml": Data(document.utf8),
+            "customXml/item1.xml": Data("<private>mapping</private>".utf8)
+        ]
+        for (path, data) in parts {
+            try archive.addEntry(
+                with: path,
+                type: .file,
+                uncompressedSize: Int64(data.count),
+                provider: { position, size in
+                    let start = Int(position)
+                    return data.subdata(in: start..<min(start + size, data.count))
+                }
+            )
+        }
+        return try #require(archive.data)
+    }
+
+    private func fixtureDOCXWithImages() throws -> Data {
+        let archive = try Archive(accessMode: .create)
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z1KkAAAAASUVORK5CYII=")!
+        let drawing = """
+        <w:r><w:drawing><wp:anchor distT="0" distR="0" distB="0" distL="0" behindDoc="0">
+          <wp:positionH relativeFrom="page"><wp:posOffset>1270000</wp:posOffset></wp:positionH>
+          <wp:positionV relativeFrom="page"><wp:posOffset>2540000</wp:posOffset></wp:positionV>
+          <wp:extent cx="2540000" cy="1270000"/><wp:wrapSquare wrapText="bothSides"/>
+          <wp:docPr id="1" name="Body image" descr="Body alternative text"/>
+          <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rId5"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
+        </wp:anchor></w:drawing></w:r>
+        """
+        let document = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+          <w:body><w:p><w:r><w:t>Before</w:t></w:r>\(drawing)<w:r><w:t>After</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId6"/></w:sectPr></w:body>
+        </w:document>
+        """
+        let header = """
+        <w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+          <w:p><w:r><w:drawing><wp:inline><wp:extent cx="1270000" cy="635000"/><wp:docPr id="2" name="Header image"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rId1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
+        </w:hdr>
+        """
+        let documentRels = """
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>
+          <Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+        </Relationships>
+        """
+        let headerRels = """
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image2.png"/>
+        </Relationships>
+        """
+        let parts: [String: Data] = [
+            "[Content_Types].xml": Data("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/header1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/></Types>".utf8),
+            "_rels/.rels": Data("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>".utf8),
+            "word/document.xml": Data(document.utf8),
+            "word/_rels/document.xml.rels": Data(documentRels.utf8),
+            "word/header1.xml": Data(header.utf8),
+            "word/_rels/header1.xml.rels": Data(headerRels.utf8),
+            "word/media/image1.png": png,
+            "word/media/image2.png": png
+        ]
+        for (path, data) in parts {
+            try archive.addEntry(
+                with: path,
+                type: .file,
+                uncompressedSize: Int64(data.count),
+                provider: { position, size in
+                    let start = Int(position)
+                    return data.subdata(in: start..<min(start + size, data.count))
+                }
+            )
+        }
+        return try #require(archive.data)
+    }
+}
