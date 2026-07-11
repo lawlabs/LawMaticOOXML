@@ -411,6 +411,20 @@ public struct OOXMLPackage: @unchecked Sendable {
         return image
     }
 
+    public func dataByUpdatingParts(
+        updating: [String: Data] = [:],
+        removing: [String] = []
+    ) throws -> Data {
+        var updatedParts = parts
+        for path in removing {
+            updatedParts.removeValue(forKey: path)
+        }
+        for (path, data) in updating {
+            updatedParts[path] = data
+        }
+        return try Self.createArchive(parts: updatedParts)
+    }
+
     static func createArchive(parts: [String: Data]) throws -> Data {
         let archive = try Archive(accessMode: .create)
         for path in parts.keys.sorted() {
