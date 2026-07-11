@@ -119,12 +119,11 @@ enum OOXMLImageCatalog {
 
             var result: [OOXMLImageDescriptor] = []
             for (paragraphIndex, paragraph) in paragraphNodes.enumerated() {
-                let contentNodes = try paragraph.nodes(
-                    forXPath: ".//*[local-name()='t' or local-name()='drawing' or local-name()='tab' or local-name()='br' or local-name()='cr']"
-                )
+                // Relative XPath can escape a table/header paragraph context in
+                // FoundationXML and repeat drawings from later paragraphs.
+                let contentNodes = contentElements(in: paragraph)
                 var textOffset = 0
-                for node in contentNodes {
-                    guard let element = node as? XMLElement else { continue }
+                for element in contentNodes {
                     if element.lmFirstAncestor(localName: "pPr") != nil { continue }
                     if element.lmLocalName == "t" {
                         if element.lmFirstAncestor(localName: "drawing") != nil { continue }
@@ -152,6 +151,26 @@ enum OOXMLImageCatalog {
             }
             return result
         }
+    }
+
+    private static func contentElements(in paragraph: XMLElement) -> [XMLElement] {
+        let supported: Set<String> = ["t", "drawing", "tab", "br", "cr"]
+        var result: [XMLElement] = []
+        func visit(_ element: XMLElement) {
+            guard let name = element.lmLocalName else { return }
+            if name == "pPr" { return }
+            if supported.contains(name) {
+                result.append(element)
+                if name == "drawing" { return }
+            }
+            for child in element.children?.compactMap({ $0 as? XMLElement }) ?? [] {
+                visit(child)
+            }
+        }
+        for child in paragraph.children?.compactMap({ $0 as? XMLElement }) ?? [] {
+            visit(child)
+        }
+        return result
     }
 
     private struct Relationship {

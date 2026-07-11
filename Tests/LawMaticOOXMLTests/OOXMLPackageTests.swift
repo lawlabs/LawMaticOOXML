@@ -549,6 +549,189 @@ struct OOXMLPackageTests {
         #expect(second.location == NSMaxRange(first))
     }
 
+    @Test("numbering.xml projects multilevel counters, overrides, bullets and list indents")
+    func numberingProjection() throws {
+        let source = try fixtureDOCXWithNumbering()
+        let package = try OOXMLPackage(data: source)
+        let catalog = try package.numberingCatalog()
+        #expect(catalog.levels.count == 3)
+
+        let references = [
+            OOXMLNumberingReference(numID: 42, level: 0),
+            OOXMLNumberingReference(numID: 42, level: 1),
+            OOXMLNumberingReference(numID: 42, level: 1),
+            OOXMLNumberingReference(numID: 42, level: 0),
+            OOXMLNumberingReference(numID: 42, level: 1),
+            OOXMLNumberingReference(numID: 43, level: 0)
+        ]
+        #expect(catalog.markers(for: references) == ["5.", "5.a)", "5.b)", "6.", "6.a)", "•"])
+
+        let text = "Alpha\nBeta\nGap\nGamma\nDelta\nEpsilon\nBullet\n"
+        let projection = try package.editorProjection(from: NSAttributedString(string: text))
+        #expect(projection.attributedString.string == text)
+        #expect(projection.attributedString.attribute(.ooxmlNumberingID, at: 0, effectiveRange: nil) as? Int == 42)
+        #expect(projection.attributedString.attribute(.ooxmlNumberingLevel, at: 6, effectiveRange: nil) as? Int == 1)
+        #expect(projection.attributedString.attribute(.ooxmlNumberingID, at: 11, effectiveRange: nil) == nil)
+        let firstStyle = try #require(
+            projection.attributedString.attribute(.paragraphStyle, at: 0, effectiveRange: nil)
+                as? NSParagraphStyle
+        )
+        #expect(firstStyle.headIndent == 36)
+        #expect(firstStyle.firstLineHeadIndent == 36)
+        #expect(firstStyle.tabStops.contains { $0.location == 36 })
+
+        let edited = NSMutableAttributedString(attributedString: projection.attributedString)
+        edited.replaceCharacters(in: NSRange(location: 0, length: 5), with: "Changed")
+        let saved = try package.applying(
+            original: OOXMLEditorSnapshot(attributedString: projection.attributedString),
+            edited: OOXMLEditorSnapshot(attributedString: edited)
+        )
+        let updated = try OOXMLPackage(data: saved)
+        #expect(updated.parts["word/numbering.xml"] == package.parts["word/numbering.xml"])
+        let xml = String(decoding: try #require(updated.parts[OOXMLPackage.mainDocumentPath]), as: UTF8.self)
+        #expect(xml.contains("<w:numId w:val=\"42\""))
+
+        let disabled = NSMutableAttributedString(attributedString: projection.attributedString)
+        disabled.addAttribute(.ooxmlNumberingID, value: 0, range: NSRange(location: 0, length: 6))
+        disabled.addAttribute(.ooxmlNumberingLevel, value: 0, range: NSRange(location: 0, length: 6))
+        let disabledData = try package.applying(
+            original: OOXMLEditorSnapshot(attributedString: projection.attributedString),
+            edited: OOXMLEditorSnapshot(attributedString: disabled)
+        )
+        let disabledPackage = try OOXMLPackage(data: disabledData)
+        let disabledXML = String(
+            decoding: try #require(disabledPackage.parts[OOXMLPackage.mainDocumentPath]),
+            as: UTF8.self
+        )
+        let disabledDocument = try XMLDocument(xmlString: disabledXML)
+        #expect(try disabledDocument.nodes(
+            forXPath: "//*[local-name()='p'][1]/*[local-name()='pPr']/*[local-name()='numPr']/*[local-name()='numId' and @*[local-name()='val']='0']"
+        ).count == 1)
+    }
+
+    @Test("Applying a list to a document without numbering creates a native numbering part")
+    func createsNumberingPartOnDemand() throws {
+        let source = try fixtureDOCXParagraphs(["First", "Second"])
+        let package = try OOXMLPackage(data: source)
+        let catalog = try package.numberingCatalog()
+        let bullet = try #require(catalog.levels.first { $0.level == 0 && $0.numberFormat == "bullet" })
+        let projection = try package.editorProjection(
+            from: NSAttributedString(string: "First\nSecond\n")
+        )
+        let edited = NSMutableAttributedString(attributedString: projection.attributedString)
+        edited.addAttribute(.ooxmlNumberingID, value: bullet.numID, range: NSRange(location: 0, length: 6))
+        edited.addAttribute(.ooxmlNumberingLevel, value: 0, range: NSRange(location: 0, length: 6))
+
+        let data = try package.applying(
+            original: OOXMLEditorSnapshot(attributedString: projection.attributedString),
+            edited: OOXMLEditorSnapshot(attributedString: edited)
+        )
+        let updated = try OOXMLPackage(data: data)
+        let numbering = try XMLDocument(
+            data: try #require(updated.parts["word/numbering.xml"]),
+            options: [.nodePreserveAll]
+        )
+        #expect(try numbering.nodes(
+            forXPath: "//*[local-name()='num' and @*[local-name()='numId']='\(bullet.numID)']"
+        ).count == 1)
+        let relationships = String(
+            decoding: try #require(updated.parts["word/_rels/document.xml.rels"]),
+            as: UTF8.self
+        )
+        let contentTypes = String(
+            decoding: try #require(updated.parts["[Content_Types].xml"]),
+            as: UTF8.self
+        )
+        #expect(relationships.contains("/numbering"))
+        #expect(contentTypes.contains("/word/numbering.xml"))
+        #expect(updated.compatibilityReport(editorText: "First\nSecond\n").mode == .lossless)
+    }
+
+    @Test("OOXML tables project native cells, spans, borders, fill and editable text")
+    func tableProjectionAndCellEdit() throws {
+        let source = try fixtureDOCXWithTable()
+        let package = try OOXMLPackage(data: source)
+        let catalog = try package.tableCatalog()
+        let table = try #require(catalog.tables.first)
+        #expect(table.columnWidthsPoints == [50, 100])
+        #expect(table.rowCount == 3)
+        #expect(table.cells.count == 4)
+        let horizontal = try #require(table.cells.first { $0.row == 0 })
+        #expect(horizontal.columnSpan == 2)
+        #expect(horizontal.widthPoints == 150)
+        #expect(horizontal.fillRGB == "D9EAF7")
+        #expect(horizontal.borders.compactMap { $0 }.allSatisfy { $0.widthPoints == 0.5 })
+        #expect(horizontal.marginsPoints == [5.4, 0, 5.4, 0])
+        let vertical = try #require(table.cells.first { $0.row == 1 && $0.column == 0 })
+        #expect(vertical.rowSpan == 2)
+        #expect(vertical.paragraphIndices == [2, 4])
+
+        let text = "Before\nA1\nB1\nB2\n\nC2\nAfter\n"
+        let projection = try package.editorProjection(from: NSAttributedString(string: text))
+        let cellStyle = try #require(
+            projection.attributedString.attribute(.paragraphStyle, at: 7, effectiveRange: nil)
+                as? NSParagraphStyle
+        )
+        #expect(cellStyle.textBlocks.first is NSTextTableBlock)
+        #expect(projection.attributedString.attribute(.ooxmlTableID, at: 7, effectiveRange: nil) as? String == table.id)
+
+        let edited = NSMutableAttributedString(attributedString: projection.attributedString)
+        let b2Range = (edited.string as NSString).range(of: "B2")
+        edited.replaceCharacters(in: b2Range, with: "B2 edited")
+        let saved = try package.applying(
+            original: OOXMLEditorSnapshot(attributedString: projection.attributedString),
+            edited: OOXMLEditorSnapshot(attributedString: edited)
+        )
+        let updated = try OOXMLPackage(data: saved)
+        let xml = String(decoding: try #require(updated.parts[OOXMLPackage.mainDocumentPath]), as: UTF8.self)
+        #expect(xml.contains("B2 edited"))
+        #expect(xml.contains("<w:gridSpan w:val=\"2\""))
+        #expect(xml.contains("<w:vMerge w:val=\"restart\""))
+        #expect(updated.compatibilityReport(editorText: edited.string).mode == .lossless)
+
+        let imported = try NSAttributedString(
+            data: source,
+            options: [.documentType: NSAttributedString.DocumentType.officeOpenXML],
+            documentAttributes: nil
+        )
+        let normalized = try package.editorProjection(from: imported)
+        #expect(!normalized.attributedString.string.contains("A 1"))
+        #expect(package.compatibilityReport(editorContent: normalized.attributedString).mode == .lossless)
+    }
+
+    @Test("Table insertion creates native WordprocessingML rows and cells")
+    func insertsNativeTable() throws {
+        let package = try OOXMLPackage(data: fixtureDOCX(textRuns: ["Hello"]))
+        let data = try package.insertingTable(
+            rows: 2,
+            columns: 3,
+            atEditorUTF16Location: 5,
+            editorText: "Hello\n"
+        )
+        let updated = try OOXMLPackage(data: data)
+        let table = try #require(updated.tableCatalog().tables.first)
+        #expect(table.rowCount == 2)
+        #expect(table.columnWidthsPoints.count == 3)
+        #expect(table.cells.count == 6)
+
+        let xml = try XMLDocument(
+            data: #require(updated.parts[OOXMLPackage.mainDocumentPath]),
+            options: [.nodePreserveAll]
+        )
+        #expect(try xml.nodes(forXPath: "//*[local-name()='tbl']").count == 1)
+        #expect(try xml.nodes(forXPath: "//*[local-name()='tr']").count == 2)
+        #expect(try xml.nodes(forXPath: "//*[local-name()='tc']").count == 6)
+        #expect(updated.compatibilityReport(editorText: "Hello\n\n\n\n\n\n\n").mode == .lossless)
+
+        let imported = try NSAttributedString(
+            data: data,
+            options: [.documentType: NSAttributedString.DocumentType.officeOpenXML],
+            documentAttributes: nil
+        )
+        let projection = try updated.editorProjection(from: imported)
+        #expect(projection.attributedString.string.contains("Hello"))
+    }
+
     @Test("Inserting an image creates media, relationship, content type and inline DrawingML")
     func insertInlineImage() throws {
         let source = try fixtureDOCX(textRuns: ["Hello"])
@@ -761,6 +944,96 @@ struct OOXMLPackageTests {
             "word/_rels/header1.xml.rels": Data(headerRels.utf8),
             "word/media/image1.png": png,
             "word/media/image2.png": png
+        ]
+        for (path, data) in parts {
+            try archive.addEntry(
+                with: path,
+                type: .file,
+                uncompressedSize: Int64(data.count),
+                provider: { position, size in
+                    let start = Int(position)
+                    return data.subdata(in: start..<min(start + size, data.count))
+                }
+            )
+        }
+        return try #require(archive.data)
+    }
+
+    private func fixtureDOCXWithNumbering() throws -> Data {
+        let archive = try Archive(accessMode: .create)
+        let listProperty: (Int, Int) -> String = { numID, level in
+            "<w:pPr><w:numPr><w:ilvl w:val=\"\(level)\"/><w:numId w:val=\"\(numID)\"/></w:numPr></w:pPr>"
+        }
+        let document = """
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+          <w:p>\(listProperty(42, 0))<w:r><w:t>Alpha</w:t></w:r></w:p>
+          <w:p><w:pPr><w:pStyle w:val="ListChild"/></w:pPr><w:r><w:t>Beta</w:t></w:r></w:p>
+          <w:p><w:r><w:t>Gap</w:t></w:r></w:p>
+          <w:p>\(listProperty(42, 1))<w:r><w:t>Gamma</w:t></w:r></w:p>
+          <w:p>\(listProperty(42, 0))<w:r><w:t>Delta</w:t></w:r></w:p>
+          <w:p>\(listProperty(42, 1))<w:r><w:t>Epsilon</w:t></w:r></w:p>
+          <w:p>\(listProperty(43, 0))<w:r><w:t>Bullet</w:t></w:r></w:p>
+          <w:sectPr/>
+        </w:body></w:document>
+        """
+        let numbering = """
+        <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:abstractNum w:abstractNumId="10">
+            <w:lvl w:ilvl="0"><w:start w:val="3"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:suff w:val="tab"/><w:lvlJc w:val="right"/><w:pPr><w:tabs><w:tab w:val="num" w:pos="720"/></w:tabs><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl>
+            <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="%1.%2)"/><w:lvlRestart w:val="1"/><w:pPr><w:ind w:left="1440" w:hanging="360"/></w:pPr></w:lvl>
+          </w:abstractNum>
+          <w:abstractNum w:abstractNumId="11"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/><w:rPr><w:rFonts w:ascii="Symbol"/></w:rPr><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl></w:abstractNum>
+          <w:num w:numId="42"><w:abstractNumId w:val="10"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride></w:num>
+          <w:num w:numId="43"><w:abstractNumId w:val="11"/></w:num>
+        </w:numbering>
+        """
+        let styles = """
+        <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="ListBase"><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="42"/></w:numPr></w:pPr></w:style><w:style w:type="paragraph" w:styleId="ListChild"><w:basedOn w:val="ListBase"/></w:style></w:styles>
+        """
+        let parts: [String: Data] = [
+            "[Content_Types].xml": Data("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>".utf8),
+            "word/document.xml": Data(document.utf8),
+            "word/numbering.xml": Data(numbering.utf8),
+            "word/styles.xml": Data(styles.utf8)
+        ]
+        for (path, data) in parts {
+            try archive.addEntry(
+                with: path,
+                type: .file,
+                uncompressedSize: Int64(data.count),
+                provider: { position, size in
+                    let start = Int(position)
+                    return data.subdata(in: start..<min(start + size, data.count))
+                }
+            )
+        }
+        return try #require(archive.data)
+    }
+
+    private func fixtureDOCXWithTable() throws -> Data {
+        let archive = try Archive(accessMode: .create)
+        let document = """
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+          <w:p><w:r><w:t>Before</w:t></w:r></w:p>
+          <w:tbl>
+            <w:tblPr><w:tblStyle w:val="TableGrid"/></w:tblPr>
+            <w:tblGrid><w:gridCol w:w="1000"/><w:gridCol w:w="2000"/></w:tblGrid>
+            <w:tr><w:tc><w:tcPr><w:tcW w:w="3000"/><w:gridSpan w:val="2"/><w:shd w:fill="D9EAF7"/></w:tcPr><w:p><w:r><w:t>A</w:t></w:r><w:r><w:t xml:space="preserve"></w:t></w:r><w:r><w:t>1</w:t></w:r></w:p></w:tc></w:tr>
+            <w:tr><w:tc><w:tcPr><w:tcW w:w="1000"/><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>B1</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="2000"/></w:tcPr><w:p><w:r><w:t>B2</w:t></w:r></w:p></w:tc></w:tr>
+            <w:tr><w:tc><w:tcPr><w:tcW w:w="1000"/><w:vMerge/></w:tcPr><w:p/></w:tc><w:tc><w:tcPr><w:tcW w:w="2000"/></w:tcPr><w:p><w:r><w:t>C2</w:t></w:r></w:p></w:tc></w:tr>
+          </w:tbl>
+          <w:p><w:r><w:t>After</w:t></w:r></w:p><w:sectPr/>
+        </w:body></w:document>
+        """
+        let parts: [String: Data] = [
+            "[Content_Types].xml": Data("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>".utf8),
+            "word/document.xml": Data(document.utf8),
+            "word/styles.xml": Data("""
+            <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:style w:type="table" w:styleId="NormalTable"><w:tblPr><w:tblCellMar><w:top w:w="0"/><w:left w:w="108"/><w:bottom w:w="0"/><w:right w:w="108"/></w:tblCellMar></w:tblPr></w:style>
+              <w:style w:type="table" w:styleId="TableGrid"><w:basedOn w:val="NormalTable"/><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:color="auto"/><w:left w:val="single" w:sz="4" w:color="auto"/><w:bottom w:val="single" w:sz="4" w:color="auto"/><w:right w:val="single" w:sz="4" w:color="auto"/><w:insideH w:val="single" w:sz="4" w:color="auto"/><w:insideV w:val="single" w:sz="4" w:color="auto"/></w:tblBorders></w:tblPr></w:style>
+            </w:styles>
+            """.utf8)
         ]
         for (path, data) in parts {
             try archive.addEntry(

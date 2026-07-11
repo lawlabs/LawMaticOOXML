@@ -13,6 +13,7 @@ struct OOXMLDocumentXML {
         let element: XMLElement
         let slots: [TextSlot]
         let logicalText: String
+        let appKitPlainText: String
         let boundaryCharacters: [Character]
 
         var text: String { logicalText }
@@ -43,18 +44,19 @@ struct OOXMLDocumentXML {
     init(data: Data) throws {
         document = try XMLDocument(data: data, options: [.nodePreserveAll])
         let nodes = try document.nodes(forXPath: "//*[local-name()='body']//*[local-name()='p']")
-        paragraphs = try nodes.compactMap { node in
+        paragraphs = nodes.compactMap { node in
             guard let paragraphElement = node as? XMLElement else { return nil }
-            let contentNodes = try paragraphElement.nodes(
-                forXPath: ".//*[local-name()='t' or local-name()='drawing' or local-name()='tab' or local-name()='br' or local-name()='cr']"
-            )
+            // Foundation's relative XPath evaluation may escape the context node
+            // when the paragraph is nested in a table cell and include content
+            // from following cells. Walk this paragraph's own subtree instead.
+            let contentNodes = Self.contentElements(in: paragraphElement)
             var logicalText = ""
+            var appKitPlainText = ""
             var logicalOffset = 0
             var segmentIndex = 0
             var slots: [TextSlot] = []
             var boundaries: [Character] = []
-            for contentNode in contentNodes {
-                guard let element = contentNode as? XMLElement else { continue }
+            for element in contentNodes {
                 if element.firstAncestor(localName: "pPr") != nil { continue }
                 if element.firstAncestor(localName: "drawing") != nil { continue }
                 if element.localElementName == "drawing" {
@@ -66,12 +68,21 @@ struct OOXMLDocumentXML {
                 }
                 if let specialCharacter = Self.editorCharacter(for: element) {
                     logicalText.append(specialCharacter)
+                    appKitPlainText.append(specialCharacter)
                     logicalOffset += (String(specialCharacter) as NSString).length
                     boundaries.append(specialCharacter)
                     segmentIndex += 1
                     continue
                 }
                 let value = element.stringValue ?? ""
+                // AppKit turns an empty preserved `w:t` into one visible space.
+                // Keep that importer-specific view solely for safe recognition;
+                // the canonical editor projection still uses the real empty text.
+                if value.isEmpty, element.xmlSpaceIsPreserved {
+                    appKitPlainText.append(" ")
+                } else {
+                    appKitPlainText += value
+                }
                 slots.append(
                     TextSlot(
                         element: element,
@@ -88,6 +99,7 @@ struct OOXMLDocumentXML {
                 element: paragraphElement,
                 slots: slots,
                 logicalText: logicalText,
+                appKitPlainText: appKitPlainText,
                 boundaryCharacters: boundaries
             )
         }
@@ -95,6 +107,31 @@ struct OOXMLDocumentXML {
 
     var paragraphTexts: [String] { paragraphs.map(\.text) }
     var plainParagraphTexts: [String] { paragraphs.map(\.plainText) }
+    var appKitPlainParagraphTexts: [String] { paragraphs.map(\.appKitPlainText) }
+
+    private static func contentElements(in paragraph: XMLElement) -> [XMLElement] {
+        let supported: Set<String> = ["t", "drawing", "tab", "br", "cr"]
+        var result: [XMLElement] = []
+
+        func visit(_ element: XMLElement) {
+            guard let name = element.localElementName else { return }
+            if name == "pPr" { return }
+            if supported.contains(name) {
+                result.append(element)
+                // DrawingML can itself contain text-like elements. The drawing
+                // is one protected object in the editor, not editable body text.
+                if name == "drawing" { return }
+            }
+            for child in element.children?.compactMap({ $0 as? XMLElement }) ?? [] {
+                visit(child)
+            }
+        }
+
+        for child in paragraph.children?.compactMap({ $0 as? XMLElement }) ?? [] {
+            visit(child)
+        }
+        return result
+    }
 
     func applying(original: OOXMLEditorSnapshot, edited: OOXMLEditorSnapshot) throws -> Data {
         let originalParagraphs = Self.editorParagraphTexts(original.text)
@@ -192,7 +229,15 @@ struct OOXMLDocumentXML {
 
             if let editedStyle = edited.paragraphStyle(at: index),
                original.paragraphStyle(at: index) != editedStyle {
-                paragraph.element.apply(style: editedStyle)
+                if let originalStyle = original.paragraphStyle(at: index),
+                   Self.differsOnlyByNumbering(originalStyle, editedStyle) {
+                    paragraph.element.applyNumbering(
+                        numID: editedStyle.numberingID,
+                        level: editedStyle.numberingLevel
+                    )
+                } else {
+                    paragraph.element.apply(style: editedStyle)
+                }
             }
 
             originalGlobalUTF16Offset += (paragraph.text as NSString).length
@@ -204,6 +249,19 @@ struct OOXMLDocumentXML {
         }
 
         return document.xmlData(options: [.nodePreserveAll])
+    }
+
+    private static func differsOnlyByNumbering(
+        _ lhs: OOXMLEditorParagraphStyle,
+        _ rhs: OOXMLEditorParagraphStyle
+    ) -> Bool {
+        var lhs = lhs
+        var rhs = rhs
+        lhs.numberingID = nil
+        lhs.numberingLevel = nil
+        rhs.numberingID = nil
+        rhs.numberingLevel = nil
+        return lhs == rhs
     }
 
     /// Replaces only the smallest changed paragraph interval. Unchanged prefix and
@@ -510,6 +568,13 @@ private extension XMLNode {
 }
 
 private extension XMLElement {
+    var xmlSpaceIsPreserved: Bool {
+        attributes?.contains {
+            ($0.name == "xml:space" || $0.localName == "space")
+                && $0.stringValue == "preserve"
+        } == true
+    }
+
     func directChild(localName: String) -> XMLElement? {
         children?.compactMap { $0 as? XMLElement }.first { $0.localElementName == localName }
     }
@@ -625,6 +690,8 @@ private extension XMLElement {
     func apply(style: OOXMLEditorParagraphStyle) {
         let properties = ensureChild(qualifiedName: "w:pPr", beforeOtherChildren: true)
 
+        applyNumbering(numID: style.numberingID, level: style.numberingLevel)
+
         properties.removeDirectChildren(localName: "jc")
         properties.ensureChild(qualifiedName: "w:jc").setWordAttribute("val", value: style.alignment.rawValue)
 
@@ -675,6 +742,22 @@ private extension XMLElement {
                 )
                 tabs.addChild(tab)
             }
+        }
+    }
+
+    func applyNumbering(numID: Int?, level: Int?) {
+        let properties = ensureChild(qualifiedName: "w:pPr", beforeOtherChildren: true)
+        properties.removeDirectChildren(localName: "numPr")
+        if let numID {
+            let numbering = properties.ensureChild(qualifiedName: "w:numPr")
+            numbering.ensureChild(qualifiedName: "w:ilvl").setWordAttribute(
+                "val",
+                value: String(max(0, level ?? 0))
+            )
+            numbering.ensureChild(qualifiedName: "w:numId").setWordAttribute(
+                "val",
+                value: String(numID)
+            )
         }
     }
 }

@@ -58,6 +58,8 @@ public struct OOXMLEditorParagraphStyle: Equatable, Sendable {
     public var maximumLineHeightPoints: Double
     public var defaultTabIntervalPoints: Double
     public var tabStops: [TabStop]
+    public var numberingID: Int?
+    public var numberingLevel: Int?
 
     public init(
         alignment: Alignment = .left,
@@ -70,7 +72,9 @@ public struct OOXMLEditorParagraphStyle: Equatable, Sendable {
         minimumLineHeightPoints: Double = 0,
         maximumLineHeightPoints: Double = 0,
         defaultTabIntervalPoints: Double = 0,
-        tabStops: [TabStop] = []
+        tabStops: [TabStop] = [],
+        numberingID: Int? = nil,
+        numberingLevel: Int? = nil
     ) {
         self.alignment = alignment
         self.leftIndentPoints = leftIndentPoints
@@ -83,6 +87,8 @@ public struct OOXMLEditorParagraphStyle: Equatable, Sendable {
         self.maximumLineHeightPoints = maximumLineHeightPoints
         self.defaultTabIntervalPoints = defaultTabIntervalPoints
         self.tabStops = tabStops
+        self.numberingID = numberingID
+        self.numberingLevel = numberingLevel
     }
 }
 
@@ -175,7 +181,9 @@ public struct OOXMLEditorSnapshot: Equatable, @unchecked Sendable {
                                 alignment: Self.editorAlignment(from: $0.alignment),
                                 locationPoints: Double($0.location)
                             )
-                        }
+                        },
+                        numberingID: attributes[.ooxmlNumberingID] as? Int,
+                        numberingLevel: attributes[.ooxmlNumberingLevel] as? Int
                     )
                 )
             )

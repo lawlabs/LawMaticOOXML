@@ -81,9 +81,14 @@ public struct OOXMLPackage: @unchecked Sendable {
         let strippedDocumentParagraphs = document.plainParagraphTexts.map {
             OOXMLDocumentXML.removingSpecialCharacters(from: $0)
         }
+        let strippedAppKitParagraphs = document.appKitPlainParagraphTexts.map {
+            OOXMLDocumentXML.removingSpecialCharacters(from: $0)
+        }
         guard baseParagraphs == document.plainParagraphTexts
                 || baseParagraphs == document.paragraphTexts
-                || strippedBaseParagraphs == strippedDocumentParagraphs else {
+                || strippedBaseParagraphs == strippedDocumentParagraphs
+                || baseParagraphs == document.appKitPlainParagraphTexts
+                || strippedBaseParagraphs == strippedAppKitParagraphs else {
             throw OOXMLPackageError.unsafeTextMapping
         }
 
@@ -92,11 +97,24 @@ public struct OOXMLPackage: @unchecked Sendable {
             in: mutable,
             expectedParagraphs: document.plainParagraphTexts
         )
+        Self.removeAppKitPhantomSpaces(
+            in: mutable,
+            importedParagraphs: document.appKitPlainParagraphTexts,
+            expectedParagraphs: document.plainParagraphTexts
+        )
         try OOXMLParagraphFormatting.apply(
             parts: parts,
             to: mutable,
             expectedParagraphs: document.plainParagraphTexts
         )
+        let numbering = try numberingCatalog()
+        try OOXMLNumberingProjection.apply(
+            catalog: numbering,
+            parts: parts,
+            to: mutable,
+            expectedParagraphs: document.plainParagraphTexts
+        )
+        OOXMLTableProjection.apply(try tableCatalog(), to: mutable)
         let documentLayout = try documentLayout()
         OOXMLSectionProjection.applySectionAttributes(documentLayout, to: mutable)
         // Some OS versions import inline drawings while others discard them. We
@@ -254,6 +272,51 @@ public struct OOXMLPackage: @unchecked Sendable {
         }
     }
 
+    /// Removes only characters that occur in AppKit's known import view but not
+    /// in the canonical OOXML paragraph. This is deliberately enabled only when
+    /// the complete paragraph matches that importer view.
+    private static func removeAppKitPhantomSpaces(
+        in value: NSMutableAttributedString,
+        importedParagraphs: [String],
+        expectedParagraphs: [String]
+    ) {
+        let current = OOXMLDocumentXML.editorParagraphTexts(value.string)
+        guard current.count == importedParagraphs.count,
+              importedParagraphs.count == expectedParagraphs.count else { return }
+
+        var starts: [Int] = []
+        var location = 0
+        for (index, paragraph) in current.enumerated() {
+            starts.append(location)
+            location += (paragraph as NSString).length
+            if index < current.count - 1 { location += 1 }
+        }
+
+        for index in current.indices.reversed() {
+            guard current[index] == importedParagraphs[index],
+                  importedParagraphs[index] != expectedParagraphs[index] else { continue }
+            let imported = importedParagraphs[index] as NSString
+            let expected = expectedParagraphs[index] as NSString
+            var importedOffset = 0
+            var expectedOffset = 0
+            var deletions: [Int] = []
+            while importedOffset < imported.length {
+                if expectedOffset < expected.length,
+                   imported.character(at: importedOffset) == expected.character(at: expectedOffset) {
+                    importedOffset += 1
+                    expectedOffset += 1
+                } else {
+                    deletions.append(importedOffset)
+                    importedOffset += 1
+                }
+            }
+            guard expectedOffset == expected.length else { continue }
+            for offset in deletions.reversed() {
+                value.deleteCharacters(in: NSRange(location: starts[index] + offset, length: 1))
+            }
+        }
+    }
+
     public func applying(
         original: OOXMLEditorSnapshot,
         edited: OOXMLEditorSnapshot
@@ -266,6 +329,11 @@ public struct OOXMLPackage: @unchecked Sendable {
         let document = try OOXMLDocumentXML(data: mainData)
         var updatedParts = parts
         updatedParts[Self.mainDocumentPath] = try document.applying(original: original, edited: edited)
+        try Self.materializeNumberingDefinitions(
+            in: &updatedParts,
+            edited: edited,
+            catalog: numberingCatalog()
+        )
         return try Self.createArchive(parts: updatedParts)
     }
 
@@ -285,15 +353,15 @@ public struct OOXMLPackage: @unchecked Sendable {
 
     private func detectedFeatures() -> [OOXMLCompatibilityIssue] {
         let rules: [(id: String, path: String?, needle: String, title: String, detail: String)] = [
-            ("headers", nil, "word/header", "Колонтитулы", "Колонтитулы сохраняются без изменений и пока не редактируются на холсте."),
-            ("footers", nil, "word/footer", "Нижние колонтитулы", "Нижние колонтитулы сохраняются без изменений и пока не редактируются на холсте."),
+            ("headers", nil, "word/header", "Колонтитулы", "Колонтитулы отображаются отдельным слоем и сохраняются без изменений; редактирование пока отключено."),
+            ("footers", nil, "word/footer", "Нижние колонтитулы", "Нижние колонтитулы отображаются отдельным слоем и сохраняются без изменений; редактирование пока отключено."),
             ("footnotes", "word/footnotes.xml", "", "Сноски", "Сноски сохраняются в пакете; их отдельный редактор ещё не подключён."),
             ("comments", "word/comments.xml", "", "Комментарии", "Комментарии сохраняются, но пока не отображаются в интерфейсе."),
             ("drawings", Self.mainDocumentPath, "<w:drawing", "Изображения", "Изображения читаются из DrawingML; неподдерживаемые форматы показываются точными заглушками."),
             ("math", Self.mainDocumentPath, "<m:oMath", "Формулы", "Формулы сохраняются как исходный OOXML и пока не редактируются."),
             ("tracked-changes", Self.mainDocumentPath, "<w:ins", "Исправления", "Существующие исправления сохраняются; принятие и отклонение ещё не подключено."),
             ("content-controls", Self.mainDocumentPath, "<w:sdt", "Поля документа", "Content Controls сохраняются; визуальное управление ими будет добавлено отдельно."),
-            ("tables", Self.mainDocumentPath, "<w:tbl", "Таблицы", "Таблицы сохраняются, но сложная структура может отображаться упрощённо.")
+            ("tables", Self.mainDocumentPath, "<w:tbl", "Таблицы", "Таблицы отображаются нативными ячейками и сохраняются через исходный OOXML; вложенные таблицы и часть расширенных свойств пока показываются упрощённо.")
         ]
 
         return rules.compactMap { rule in
