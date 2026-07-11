@@ -55,6 +55,7 @@ struct OOXMLDocumentXML {
             var boundaries: [Character] = []
             for contentNode in contentNodes {
                 guard let element = contentNode as? XMLElement else { continue }
+                if element.firstAncestor(localName: "pPr") != nil { continue }
                 if element.firstAncestor(localName: "drawing") != nil { continue }
                 if element.localElementName == "drawing" {
                     logicalText += OOXMLImageCatalog.objectCharacter
@@ -641,6 +642,40 @@ private extension XMLElement {
         let spacing = properties.ensureChild(qualifiedName: "w:spacing")
         spacing.setWordAttribute("before", value: String(Int((style.spacingBeforePoints * 20).rounded())))
         spacing.setWordAttribute("after", value: String(Int((style.spacingAfterPoints * 20).rounded())))
+        if style.minimumLineHeightPoints > 0,
+           abs(style.minimumLineHeightPoints - style.maximumLineHeightPoints) < 0.001 {
+            spacing.setWordAttribute(
+                "line",
+                value: String(Int((style.minimumLineHeightPoints * 20).rounded()))
+            )
+            spacing.setWordAttribute("lineRule", value: "exact")
+        } else if style.minimumLineHeightPoints > 0 {
+            spacing.setWordAttribute(
+                "line",
+                value: String(Int((style.minimumLineHeightPoints * 20).rounded()))
+            )
+            spacing.setWordAttribute("lineRule", value: "atLeast")
+        } else if style.lineHeightMultiple > 0 {
+            spacing.setWordAttribute(
+                "line",
+                value: String(Int((style.lineHeightMultiple * 240).rounded()))
+            )
+            spacing.setWordAttribute("lineRule", value: "auto")
+        }
+
+        properties.removeDirectChildren(localName: "tabs")
+        if !style.tabStops.isEmpty {
+            let tabs = properties.ensureChild(qualifiedName: "w:tabs")
+            for stop in style.tabStops {
+                let tab = XMLElement(name: "w:tab")
+                tab.setWordAttribute("val", value: stop.alignment.rawValue)
+                tab.setWordAttribute(
+                    "pos",
+                    value: String(Int((stop.locationPoints * 20).rounded()))
+                )
+                tabs.addChild(tab)
+            }
+        }
     }
 }
 

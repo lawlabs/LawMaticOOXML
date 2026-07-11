@@ -125,6 +125,7 @@ enum OOXMLImageCatalog {
                 var textOffset = 0
                 for node in contentNodes {
                     guard let element = node as? XMLElement else { continue }
+                    if element.lmFirstAncestor(localName: "pPr") != nil { continue }
                     if element.lmLocalName == "t" {
                         if element.lmFirstAncestor(localName: "drawing") != nil { continue }
                         textOffset += ((element.stringValue ?? "") as NSString).length
@@ -142,7 +143,7 @@ enum OOXMLImageCatalog {
                         sourcePath: sourcePath,
                         relationshipMap: relationships,
                         parts: parts,
-                        paragraphIndex: sourcePath == OOXMLPackage.mainDocumentPath ? paragraphIndex : nil,
+                        paragraphIndex: paragraphIndex,
                         textOffset: textOffset,
                         ordinal: result.count
                     ) else { continue }

@@ -56,6 +56,12 @@ public struct OOXMLPackage: @unchecked Sendable {
         return OOXMLCompatibilityReport(mode: mode, issues: detectedFeatures())
     }
 
+    public func compatibilityReport(editorContent: NSAttributedString) -> OOXMLCompatibilityReport {
+        compatibilityReport(
+            editorText: OOXMLEditorSnapshot(attributedString: editorContent).text
+        )
+    }
+
     public func imageCatalog() throws -> [OOXMLImageDescriptor] {
         try OOXMLImageCatalog.read(parts: parts)
     }
@@ -86,6 +92,13 @@ public struct OOXMLPackage: @unchecked Sendable {
             in: mutable,
             expectedParagraphs: document.plainParagraphTexts
         )
+        try OOXMLParagraphFormatting.apply(
+            parts: parts,
+            to: mutable,
+            expectedParagraphs: document.plainParagraphTexts
+        )
+        let documentLayout = try documentLayout()
+        OOXMLSectionProjection.applySectionAttributes(documentLayout, to: mutable)
         // Some OS versions import inline drawings while others discard them. We
         // normalize both paths and install our own stable attachments.
         let existingObjectRanges = (0..<mutable.length).compactMap { location -> NSRange? in
@@ -98,7 +111,10 @@ public struct OOXMLPackage: @unchecked Sendable {
         }
 
         var images = try imageCatalog()
-        let mainIndices = images.indices.filter { images[$0].paragraphIndex != nil }
+        let mainIndices = images.indices.filter {
+            images[$0].sourcePartPath == Self.mainDocumentPath
+                && images[$0].paragraphIndex != nil
+        }
             .sorted {
                 let lhs = images[$0]
                 let rhs = images[$1]
@@ -164,6 +180,19 @@ public struct OOXMLPackage: @unchecked Sendable {
                 range: NSRange(location: 0, length: value.length)
             )
             mutable.insert(value, at: min(insertion.baseLocation, mutable.length))
+        }
+
+
+        let sectionBreakLocations = OOXMLSectionProjection.insertPageBreakControls(
+            documentLayout,
+            into: mutable
+        )
+        if !sectionBreakLocations.isEmpty {
+            for index in images.indices {
+                guard let location = images[index].editorUTF16Location else { continue }
+                let shift = sectionBreakLocations.filter { $0 <= location }.count
+                if shift > 0 { images[index] = images[index].withEditorLocation(location + shift) }
+            }
         }
 
         return OOXMLEditorProjection(attributedString: mutable, images: images)

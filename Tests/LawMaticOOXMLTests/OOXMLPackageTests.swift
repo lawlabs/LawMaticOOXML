@@ -291,6 +291,7 @@ struct OOXMLPackageTests {
 
         let header = try #require(projection.images.first { $0.placement == .headerInline })
         #expect(header.editorUTF16Location == nil)
+        #expect(header.paragraphIndex == 1)
         #expect(header.mediaPath == "word/media/image2.png")
     }
 
@@ -349,6 +350,203 @@ struct OOXMLPackageTests {
             in: container
         )
         #expect(frame.minX > 290)
+    }
+
+    @Test("Section page size, margins, columns and document grid are read from OOXML")
+    func sectionPageLayout() throws {
+        let source = try fixtureDOCXWithLayoutAndStyles()
+        let layout = try OOXMLPackage(data: source).pageLayout()
+
+        #expect(abs(layout.widthPoints - 792) < 0.001)
+        #expect(abs(layout.heightPoints - 612) < 0.001)
+        #expect(abs(layout.marginLeftPoints - 72) < 0.001)
+        #expect(abs(layout.marginRightPoints - 36) < 0.001)
+        #expect(abs(layout.marginTopPoints - 54) < 0.001)
+        #expect(abs(layout.marginBottomPoints - 45) < 0.001)
+        #expect(layout.orientation == .landscape)
+        #expect(layout.columnCount == 2)
+        #expect(abs(layout.columnSpacingPoints - 18) < 0.001)
+        #expect(layout.documentGridLinePitchPoints == 18)
+    }
+
+    @Test("Paragraph defaults, based-on styles and direct properties form one TextKit style")
+    func paragraphStyleCascade() throws {
+        let source = try fixtureDOCXWithLayoutAndStyles()
+        let package = try OOXMLPackage(data: source)
+        let projection = try package.editorProjection(
+            from: NSAttributedString(string: "Styled paragraph\n")
+        )
+        let style = try #require(
+            projection.attributedString.attribute(
+                .paragraphStyle,
+                at: 0,
+                effectiveRange: nil
+            ) as? NSParagraphStyle
+        )
+
+        #expect(style.alignment == .justified)
+        #expect(abs(style.headIndent - 36) < 0.001)
+        #expect(abs(style.firstLineHeadIndent - 64.35) < 0.001)
+        #expect(abs(style.paragraphSpacingBefore - 6) < 0.001)
+        #expect(abs(style.paragraphSpacing - 8) < 0.001)
+        #expect(abs(style.lineHeightMultiple - (259.0 / 240.0)) < 0.001)
+        #expect(abs(style.defaultTabInterval - 36) < 0.001)
+        #expect(style.tabStops.map(\.location) == [72, 216])
+        #expect(
+            projection.attributedString.attribute(
+                .ooxmlKeepNext,
+                at: 0,
+                effectiveRange: nil
+            ) as? Bool == true
+        )
+        #expect(
+            projection.attributedString.attribute(
+                .ooxmlPageBreakBefore,
+                at: 0,
+                effectiveRange: nil
+            ) as? Bool == true
+        )
+    }
+
+    @Test("Splitting a paragraph serializes line height and custom tab stops")
+    func splitParagraphPreservesAdvancedLayout() throws {
+        let source = try fixtureDOCXParagraphs(
+            ["AlphaBeta"],
+            paragraphProperties: "<w:pPr><w:spacing w:before=\"120\" w:after=\"160\" w:line=\"360\" w:lineRule=\"auto\"/><w:tabs><w:tab w:val=\"right\" w:pos=\"2880\"/></w:tabs></w:pPr>"
+        )
+        let package = try OOXMLPackage(data: source)
+        let projection = try package.editorProjection(
+            from: NSAttributedString(string: "AlphaBeta\n")
+        )
+        let editedValue = NSMutableAttributedString(attributedString: projection.attributedString)
+        editedValue.insert(NSAttributedString(string: "\n"), at: 5)
+
+        let result = try package.applying(
+            original: OOXMLEditorSnapshot(attributedString: projection.attributedString),
+            edited: OOXMLEditorSnapshot(attributedString: editedValue)
+        )
+        let updated = try OOXMLPackage(data: result)
+        let xml = String(
+            decoding: try #require(updated.parts[OOXMLPackage.mainDocumentPath]),
+            as: UTF8.self
+        )
+        let xmlDocument = try XMLDocument(xmlString: xml)
+        #expect(try xmlDocument.nodes(forXPath: "//*[local-name()='spacing' and @*[local-name()='line']='360']").count == 2)
+        #expect(try xmlDocument.nodes(forXPath: "//*[local-name()='tab' and @*[local-name()='pos']='2880']").count == 2)
+        #expect(updated.compatibilityReport(editorText: "Alpha\nBeta\n").mode == .lossless)
+    }
+
+    @Test("Multiple sections retain independent page geometry and force the next TextKit container")
+    func multipleSectionPageLayouts() throws {
+        let source = try fixtureDOCXMultipleSections(breakType: "nextPage")
+        let package = try OOXMLPackage(data: source)
+        let layout = try package.documentLayout()
+
+        #expect(layout.sections.count == 2)
+        #expect(layout.sections[0].pageLayout.orientation == .landscape)
+        #expect(layout.sections[0].breakKind == .nextPage)
+        #expect(layout.sections[1].pageLayout.orientation == .portrait)
+        #expect(layout.sections[1].pageLayout.marginLeftPoints == 72)
+        #expect(layout.sections[1].pageLayout.resolvedColumns.count == 2)
+        #expect(layout.sections[1].pageLayout.resolvedColumns[0].widthPoints == 150)
+        #expect(layout.sections[1].pageLayout.resolvedColumns[0].spacingAfterPoints == 18)
+        #expect(layout.sections[1].pageLayout.resolvedColumns[1].widthPoints == 250)
+
+        let projection = try package.editorProjection(
+            from: NSAttributedString(string: "First section\nSecond section\n")
+        )
+        #expect(projection.attributedString.string == "First section\n\u{000C}Second section\n")
+        #expect(OOXMLEditorSnapshot(attributedString: projection.attributedString).text == "First section\nSecond section\n")
+        #expect(package.compatibilityReport(editorContent: projection.attributedString).mode == .lossless)
+
+        let storage = NSTextStorage(attributedString: projection.attributedString)
+        let manager = NSLayoutManager()
+        storage.addLayoutManager(manager)
+        let firstContainer = NSTextContainer(size: NSSize(width: 700, height: 500))
+        let secondContainer = NSTextContainer(size: NSSize(width: 400, height: 700))
+        manager.addTextContainer(firstContainer)
+        manager.addTextContainer(secondContainer)
+        manager.ensureLayout(for: firstContainer)
+        manager.ensureLayout(for: secondContainer)
+        let firstCharacters = manager.characterRange(
+            forGlyphRange: manager.glyphRange(for: firstContainer),
+            actualGlyphRange: nil
+        )
+        #expect(firstCharacters == NSRange(location: 0, length: 15))
+        let secondStart = NSMaxRange(firstCharacters)
+        #expect(
+            projection.attributedString.attribute(
+                .ooxmlSectionIndex,
+                at: secondStart,
+                effectiveRange: nil
+            ) as? Int == 1
+        )
+    }
+
+    @Test("A continuous column change injects a protected container transition")
+    func continuousSectionChangesColumnsInSamePageRegion() throws {
+        let source = try fixtureDOCXMultipleSections(breakType: "continuous")
+        let package = try OOXMLPackage(data: source)
+        let imported = NSAttributedString(string: "First section\nSecond section\n")
+        let projection = try package.editorProjection(from: imported)
+
+        #expect(projection.attributedString.string == "First section\n\u{000C}Second section\n")
+        #expect(OOXMLEditorSnapshot(attributedString: projection.attributedString).text == imported.string)
+        #expect(try package.documentLayout().sections[0].breakKind == .continuous)
+    }
+
+    @Test("Header text is resolved through the section relationship")
+    func headerFooterCatalogImportsVisibleText() throws {
+        let package = try OOXMLPackage(data: fixtureDOCXWithImages())
+        let catalog = try package.headerFooterCatalog()
+        let header = try #require(catalog.first)
+        #expect(header.sectionID == 0)
+        #expect(header.region == .header)
+        #expect(header.variant == .default)
+        #expect(header.sourcePartPath == "word/header1.xml")
+        #expect(header.attributedString.string == "КОЛОНТИТУЛЫ\n")
+    }
+
+    @Test("TextKit flows text through all columns before another physical page is needed")
+    func textFlowsAcrossColumns() throws {
+        let layout = OOXMLPageLayout(
+            widthPoints: 500,
+            heightPoints: 300,
+            marginTopPoints: 20,
+            marginRightPoints: 20,
+            marginBottomPoints: 20,
+            marginLeftPoints: 20,
+            columnCount: 2,
+            columnSpacingPoints: 20
+        )
+        let columns = layout.resolvedColumns
+        #expect(columns.map(\.widthPoints) == [220, 220])
+
+        let value = Array(repeating: "Legal paragraph with enough words to wrap.", count: 80)
+            .joined(separator: " ")
+        let storage = NSTextStorage(
+            string: value,
+            attributes: [.font: NSFont.systemFont(ofSize: 12)]
+        )
+        let manager = NSLayoutManager()
+        storage.addLayoutManager(manager)
+        let containers = columns.map {
+            NSTextContainer(size: NSSize(width: $0.widthPoints, height: 260))
+        }
+        containers.forEach(manager.addTextContainer)
+        containers.forEach { manager.ensureLayout(for: $0) }
+        let first = manager.characterRange(
+            forGlyphRange: manager.glyphRange(for: containers[0]),
+            actualGlyphRange: nil
+        )
+        let second = manager.characterRange(
+            forGlyphRange: manager.glyphRange(for: containers[1]),
+            actualGlyphRange: nil
+        )
+
+        #expect(first.length > 0)
+        #expect(second.length > 0)
+        #expect(second.location == NSMaxRange(first))
     }
 
     @Test("Inserting an image creates media, relationship, content type and inline DrawingML")
@@ -539,6 +737,7 @@ struct OOXMLPackageTests {
         """
         let header = """
         <w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+          <w:p><w:r><w:t>КОЛОНТИТУЛЫ</w:t></w:r></w:p>
           <w:p><w:r><w:drawing><wp:inline><wp:extent cx="1270000" cy="635000"/><wp:docPr id="2" name="Header image"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rId1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
         </w:hdr>
         """
@@ -562,6 +761,77 @@ struct OOXMLPackageTests {
             "word/_rels/header1.xml.rels": Data(headerRels.utf8),
             "word/media/image1.png": png,
             "word/media/image2.png": png
+        ]
+        for (path, data) in parts {
+            try archive.addEntry(
+                with: path,
+                type: .file,
+                uncompressedSize: Int64(data.count),
+                provider: { position, size in
+                    let start = Int(position)
+                    return data.subdata(in: start..<min(start + size, data.count))
+                }
+            )
+        }
+        return try #require(archive.data)
+    }
+
+    private func fixtureDOCXWithLayoutAndStyles() throws -> Data {
+        let archive = try Archive(accessMode: .create)
+        let document = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:body>
+            <w:p><w:pPr><w:pStyle w:val="LegalBody"/><w:ind w:firstLine="567"/><w:jc w:val="both"/><w:pageBreakBefore/></w:pPr><w:r><w:t>Styled paragraph</w:t></w:r></w:p>
+            <w:sectPr><w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/><w:pgMar w:top="1080" w:right="720" w:bottom="900" w:left="1440" w:header="360" w:footer="480" w:gutter="120"/><w:cols w:num="2" w:space="360"/><w:docGrid w:linePitch="360"/></w:sectPr>
+          </w:body>
+        </w:document>
+        """
+        let styles = """
+        <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="259" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>
+          <w:style w:type="paragraph" w:styleId="Base"><w:pPr><w:ind w:left="720"/><w:keepNext/></w:pPr></w:style>
+          <w:style w:type="paragraph" w:styleId="LegalBody"><w:basedOn w:val="Base"/><w:pPr><w:spacing w:before="120"/><w:tabs><w:tab w:val="left" w:pos="1440"/><w:tab w:val="right" w:pos="4320"/></w:tabs></w:pPr></w:style>
+        </w:styles>
+        """
+        let settings = """
+        <w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:defaultTabStop w:val="720"/></w:settings>
+        """
+        let parts: [String: Data] = [
+            "[Content_Types].xml": Data("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>".utf8),
+            "word/document.xml": Data(document.utf8),
+            "word/styles.xml": Data(styles.utf8),
+            "word/settings.xml": Data(settings.utf8)
+        ]
+        for (path, data) in parts {
+            try archive.addEntry(
+                with: path,
+                type: .file,
+                uncompressedSize: Int64(data.count),
+                provider: { position, size in
+                    let start = Int(position)
+                    return data.subdata(in: start..<min(start + size, data.count))
+                }
+            )
+        }
+        return try #require(archive.data)
+    }
+
+    private func fixtureDOCXMultipleSections(breakType: String) throws -> Data {
+        let archive = try Archive(accessMode: .create)
+        let document = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:body>
+            <w:p><w:pPr><w:sectPr><w:type w:val="\(breakType)"/><w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/><w:pgMar w:left="1440" w:right="720" w:top="720" w:bottom="720"/></w:sectPr></w:pPr><w:r><w:t>First section</w:t></w:r></w:p>
+            <w:p><w:r><w:t>Second section</w:t></w:r></w:p>
+            <w:sectPr><w:pgSz w:w="11900" w:h="16840"/><w:pgMar w:left="1440" w:right="1440" w:top="1440" w:bottom="1440"/><w:cols w:equalWidth="0"><w:col w:w="3000" w:space="360"/><w:col w:w="5000"/></w:cols></w:sectPr>
+          </w:body>
+        </w:document>
+        """
+        let parts: [String: Data] = [
+            "[Content_Types].xml": Data("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>".utf8),
+            "word/document.xml": Data(document.utf8)
         ]
         for (path, data) in parts {
             try archive.addEntry(

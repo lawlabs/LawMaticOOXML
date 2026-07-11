@@ -37,12 +37,27 @@ public struct OOXMLEditorParagraphStyle: Equatable, Sendable {
         case both
     }
 
+    public struct TabStop: Equatable, Sendable {
+        public var alignment: Alignment
+        public var locationPoints: Double
+
+        public init(alignment: Alignment = .left, locationPoints: Double) {
+            self.alignment = alignment
+            self.locationPoints = locationPoints
+        }
+    }
+
     public var alignment: Alignment
     public var leftIndentPoints: Double
     public var rightIndentPoints: Double
     public var firstLineIndentPoints: Double
     public var spacingBeforePoints: Double
     public var spacingAfterPoints: Double
+    public var lineHeightMultiple: Double
+    public var minimumLineHeightPoints: Double
+    public var maximumLineHeightPoints: Double
+    public var defaultTabIntervalPoints: Double
+    public var tabStops: [TabStop]
 
     public init(
         alignment: Alignment = .left,
@@ -50,7 +65,12 @@ public struct OOXMLEditorParagraphStyle: Equatable, Sendable {
         rightIndentPoints: Double = 0,
         firstLineIndentPoints: Double = 0,
         spacingBeforePoints: Double = 0,
-        spacingAfterPoints: Double = 0
+        spacingAfterPoints: Double = 0,
+        lineHeightMultiple: Double = 0,
+        minimumLineHeightPoints: Double = 0,
+        maximumLineHeightPoints: Double = 0,
+        defaultTabIntervalPoints: Double = 0,
+        tabStops: [TabStop] = []
     ) {
         self.alignment = alignment
         self.leftIndentPoints = leftIndentPoints
@@ -58,6 +78,11 @@ public struct OOXMLEditorParagraphStyle: Equatable, Sendable {
         self.firstLineIndentPoints = firstLineIndentPoints
         self.spacingBeforePoints = spacingBeforePoints
         self.spacingAfterPoints = spacingAfterPoints
+        self.lineHeightMultiple = lineHeightMultiple
+        self.minimumLineHeightPoints = minimumLineHeightPoints
+        self.maximumLineHeightPoints = maximumLineHeightPoints
+        self.defaultTabIntervalPoints = defaultTabIntervalPoints
+        self.tabStops = tabStops
     }
 }
 
@@ -77,11 +102,12 @@ public struct OOXMLEditorSnapshot: Equatable, @unchecked Sendable {
     public let paragraphs: [Paragraph]
 
     public init(attributedString: NSAttributedString) {
-        text = attributedString.string
-        let fullRange = NSRange(location: 0, length: attributedString.length)
+        let source = Self.removingSyntheticSectionBreaks(from: attributedString)
+        text = source.string
+        let fullRange = NSRange(location: 0, length: source.length)
 
         var runs: [TextRun] = []
-        attributedString.enumerateAttributes(in: fullRange) { attributes, range, _ in
+        source.enumerateAttributes(in: fullRange) { attributes, range, _ in
             let font = attributes[.font] as? NSFont
             let traits = font.map { NSFontManager.shared.traits(of: $0) } ?? []
             let color = (attributes[.foregroundColor] as? NSColor)?.usingColorSpace(.sRGB)
@@ -117,8 +143,8 @@ public struct OOXMLEditorSnapshot: Equatable, @unchecked Sendable {
         while cursor < max(1, nsText.length) {
             let probe = min(cursor, max(0, nsText.length - 1))
             let range = nsText.paragraphRange(for: NSRange(location: probe, length: 0))
-            let attributes = attributedString.length > 0
-                ? attributedString.attributes(at: min(probe, attributedString.length - 1), effectiveRange: nil)
+            let attributes = source.length > 0
+                ? source.attributes(at: min(probe, source.length - 1), effectiveRange: nil)
                 : [:]
             let style = attributes[.paragraphStyle] as? NSParagraphStyle
 
@@ -139,7 +165,17 @@ public struct OOXMLEditorSnapshot: Equatable, @unchecked Sendable {
                         rightIndentPoints: Double(-(style?.tailIndent ?? 0)),
                         firstLineIndentPoints: Double((style?.firstLineHeadIndent ?? 0) - (style?.headIndent ?? 0)),
                         spacingBeforePoints: Double(style?.paragraphSpacingBefore ?? 0),
-                        spacingAfterPoints: Double(style?.paragraphSpacing ?? 0)
+                        spacingAfterPoints: Double(style?.paragraphSpacing ?? 0),
+                        lineHeightMultiple: Double(style?.lineHeightMultiple ?? 0),
+                        minimumLineHeightPoints: Double(style?.minimumLineHeight ?? 0),
+                        maximumLineHeightPoints: Double(style?.maximumLineHeight ?? 0),
+                        defaultTabIntervalPoints: Double(style?.defaultTabInterval ?? 0),
+                        tabStops: (style?.tabStops ?? []).map {
+                            OOXMLEditorParagraphStyle.TabStop(
+                                alignment: Self.editorAlignment(from: $0.alignment),
+                                locationPoints: Double($0.location)
+                            )
+                        }
                     )
                 )
             )
@@ -151,11 +187,54 @@ public struct OOXMLEditorSnapshot: Equatable, @unchecked Sendable {
         paragraphs = paragraphValues
     }
 
+    public static func normalizedUTF16Location(
+        _ editorLocation: Int,
+        in attributedString: NSAttributedString
+    ) -> Int {
+        guard attributedString.length > 0 else { return 0 }
+        let upperBound = min(max(0, editorLocation), attributedString.length)
+        var removed = 0
+        attributedString.enumerateAttribute(
+            .ooxmlSyntheticSectionBreak,
+            in: NSRange(location: 0, length: upperBound)
+        ) { value, range, _ in
+            if value as? Bool == true { removed += range.length }
+        }
+        return upperBound - removed
+    }
+
     public func textStyle(atUTF16Offset offset: Int) -> OOXMLEditorTextStyle? {
         textRuns.first { NSLocationInRange(offset, $0.range) }?.style
     }
 
     public func paragraphStyle(at index: Int) -> OOXMLEditorParagraphStyle? {
         paragraphs.indices.contains(index) ? paragraphs[index].style : nil
+    }
+
+    private static func editorAlignment(
+        from alignment: NSTextAlignment
+    ) -> OOXMLEditorParagraphStyle.Alignment {
+        switch alignment {
+        case .center: return .center
+        case .right: return .right
+        case .justified: return .both
+        default: return .left
+        }
+    }
+
+    private static func removingSyntheticSectionBreaks(
+        from attributedString: NSAttributedString
+    ) -> NSAttributedString {
+        let mutable = NSMutableAttributedString(attributedString: attributedString)
+        guard mutable.length > 0 else { return mutable }
+        var ranges: [NSRange] = []
+        mutable.enumerateAttribute(
+            .ooxmlSyntheticSectionBreak,
+            in: NSRange(location: 0, length: mutable.length)
+        ) { value, range, _ in
+            if value as? Bool == true { ranges.append(range) }
+        }
+        for range in ranges.reversed() { mutable.deleteCharacters(in: range) }
+        return mutable
     }
 }
