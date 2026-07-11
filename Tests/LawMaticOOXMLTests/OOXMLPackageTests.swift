@@ -127,6 +127,141 @@ struct OOXMLPackageTests {
         }
     }
 
+    @Test("Word tabs and manual line breaks are projected exactly")
+    func specialCharactersAreProjected() throws {
+        let source = try fixtureDOCX(
+            textRuns: ["A"],
+            extraBody: "<w:r><w:tab/><w:t>B</w:t><w:br/><w:t>C</w:t><w:cr/><w:t>D</w:t></w:r>"
+        )
+        let imported = try NSAttributedString(
+            data: source,
+            options: [.documentType: NSAttributedString.DocumentType.officeOpenXML],
+            documentAttributes: nil
+        )
+        let package = try OOXMLPackage(data: source)
+
+        // AppKit currently omits w:cr; the OOXML projection restores it.
+        #expect(imported.string == "A\tB\u{2028}CD\n")
+        let projection = try package.editorProjection(from: imported)
+        #expect(projection.attributedString.string == "A\tB\u{2028}C\u{2028}D\n")
+        #expect(
+            package.compatibilityReport(editorText: projection.attributedString.string).mode
+                == .lossless
+        )
+    }
+
+    @Test("Text edited after a tab stays after the OOXML tab element")
+    func editAfterTabPreservesBoundary() throws {
+        let source = try fixtureDOCX(
+            textRuns: ["A"],
+            extraBody: "<w:r><w:tab/><w:t>B</w:t></w:r>"
+        )
+        let package = try OOXMLPackage(data: source)
+        let original = OOXMLEditorSnapshot(
+            attributedString: NSAttributedString(string: "A\tB\n")
+        )
+        let edited = OOXMLEditorSnapshot(
+            attributedString: NSAttributedString(string: "A\tXB\n")
+        )
+
+        let result = try package.applying(original: original, edited: edited)
+        let updated = try OOXMLPackage(data: result)
+        let xml = String(
+            decoding: try #require(updated.parts[OOXMLPackage.mainDocumentPath]),
+            as: UTF8.self
+        )
+
+        #expect(xml.range(of: "<w:tab")!.lowerBound < xml.range(of: "XB")!.lowerBound)
+        #expect(!xml.contains("AX<w:tab"))
+        #expect(updated.compatibilityReport(editorText: "A\tXB\n").mode == .lossless)
+    }
+
+    @Test("Text can be inserted before a leading OOXML tab")
+    func editBeforeLeadingTabCreatesTextSlot() throws {
+        let source = try fixtureDOCX(
+            textRuns: [],
+            extraBody: "<w:r><w:tab/><w:t>Body</w:t></w:r>"
+        )
+        let package = try OOXMLPackage(data: source)
+        let original = OOXMLEditorSnapshot(
+            attributedString: NSAttributedString(string: "\tBody\n")
+        )
+        let edited = OOXMLEditorSnapshot(
+            attributedString: NSAttributedString(string: "Lead\tBody\n")
+        )
+
+        let result = try package.applying(original: original, edited: edited)
+        let updated = try OOXMLPackage(data: result)
+        let xml = String(
+            decoding: try #require(updated.parts[OOXMLPackage.mainDocumentPath]),
+            as: UTF8.self
+        )
+
+        #expect(xml.range(of: "Lead")!.lowerBound < xml.range(of: "<w:tab")!.lowerBound)
+        #expect(updated.compatibilityReport(editorText: "Lead\tBody\n").mode == .lossless)
+    }
+
+    @Test("An existing carriage return element survives ordinary text edits")
+    func carriageReturnIsPreserved() throws {
+        let source = try fixtureDOCX(
+            textRuns: ["Before"],
+            extraBody: "<w:r><w:cr/><w:t>After</w:t></w:r>"
+        )
+        let package = try OOXMLPackage(data: source)
+        let original = OOXMLEditorSnapshot(
+            attributedString: NSAttributedString(string: "Before\u{2028}After\n")
+        )
+        let edited = OOXMLEditorSnapshot(
+            attributedString: NSAttributedString(string: "Before\u{2028}Updated after\n")
+        )
+
+        let result = try package.applying(original: original, edited: edited)
+        let updated = try OOXMLPackage(data: result)
+        let xml = String(
+            decoding: try #require(updated.parts[OOXMLPackage.mainDocumentPath]),
+            as: UTF8.self
+        )
+
+        #expect(xml.contains("<w:cr"))
+        #expect(xml.contains("Updated after"))
+        #expect(updated.compatibilityReport(editorText: "Before\u{2028}Updated after\n").mode == .lossless)
+    }
+
+    @Test("Inserted and deleted editor separators become real OOXML elements")
+    func insertAndDeleteSpecialCharacters() throws {
+        let source = try fixtureDOCX(textRuns: ["Hello"])
+        let package = try OOXMLPackage(data: source)
+        let original = OOXMLEditorSnapshot(
+            attributedString: NSAttributedString(string: "Hello\n")
+        )
+        let withSeparators = OOXMLEditorSnapshot(
+            attributedString: NSAttributedString(string: "He\tllo\u{2028}Next\n")
+        )
+
+        let insertedData = try package.applying(original: original, edited: withSeparators)
+        let inserted = try OOXMLPackage(data: insertedData)
+        let insertedXML = String(
+            decoding: try #require(inserted.parts[OOXMLPackage.mainDocumentPath]),
+            as: UTF8.self
+        )
+        #expect(insertedXML.contains("<w:tab"))
+        #expect(insertedXML.contains("<w:br"))
+        #expect(inserted.compatibilityReport(editorText: "He\tllo\u{2028}Next\n").mode == .lossless)
+
+        let deleted = OOXMLEditorSnapshot(
+            attributedString: NSAttributedString(string: "HelloNext\n")
+        )
+        let deletedData = try inserted.applying(original: withSeparators, edited: deleted)
+        let finalPackage = try OOXMLPackage(data: deletedData)
+        let finalXML = String(
+            decoding: try #require(finalPackage.parts[OOXMLPackage.mainDocumentPath]),
+            as: UTF8.self
+        )
+        #expect(!finalXML.contains("<w:tab"))
+        #expect(!finalXML.contains("<w:br"))
+        #expect(finalPackage.compatibilityReport(editorText: "HelloNext\n").mode == .lossless)
+    }
+
     @Test("Drawing relationships, media, size and position are projected")
     func imageCatalogAndProjection() throws {
         let source = try fixtureDOCXWithImages()
@@ -179,6 +314,41 @@ struct OOXMLPackageTests {
         #expect(!xml.contains("\u{FFFC}"))
         #expect(updated.parts["word/media/image1.png"] != nil)
         #expect(updated.parts["word/header1.xml"] == package.parts["word/header1.xml"])
+    }
+
+    @Test("An inline image inherits right alignment from its Word paragraph")
+    func rightAlignedInlineImage() throws {
+        let source = try fixtureDOCXWithImages(includeRightAlignedInline: true)
+        let imported = try NSAttributedString(
+            data: source,
+            options: [.documentType: NSAttributedString.DocumentType.officeOpenXML],
+            documentAttributes: nil
+        )
+        let package = try OOXMLPackage(data: source)
+        let projection = try package.editorProjection(from: imported)
+        let image = try #require(projection.images.first { $0.name == "Right aligned image" })
+        let location = try #require(image.editorUTF16Location)
+        let paragraphStyle = projection.attributedString.attribute(
+            .paragraphStyle,
+            at: location,
+            effectiveRange: nil
+        ) as? NSParagraphStyle
+
+        #expect(paragraphStyle?.alignment == .right)
+
+        let storage = NSTextStorage(attributedString: projection.attributedString)
+        let layoutManager = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: 500, height: 500))
+        container.lineFragmentPadding = 0
+        storage.addLayoutManager(layoutManager)
+        layoutManager.addTextContainer(container)
+        layoutManager.ensureLayout(for: container)
+        let glyph = layoutManager.glyphIndexForCharacter(at: location)
+        let frame = layoutManager.boundingRect(
+            forGlyphRange: NSRange(location: glyph, length: 1),
+            in: container
+        )
+        #expect(frame.minX > 290)
     }
 
     @Test("Inserting an image creates media, relationship, content type and inline DrawingML")
@@ -342,7 +512,7 @@ struct OOXMLPackageTests {
         return try #require(archive.data)
     }
 
-    private func fixtureDOCXWithImages() throws -> Data {
+    private func fixtureDOCXWithImages(includeRightAlignedInline: Bool = false) throws -> Data {
         let archive = try Archive(accessMode: .create)
         let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z1KkAAAAASUVORK5CYII=")!
         let drawing = """
@@ -354,10 +524,17 @@ struct OOXMLPackageTests {
           <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rId5"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
         </wp:anchor></w:drawing></w:r>
         """
+        let rightAlignedInline = includeRightAlignedInline ? """
+        <w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:drawing><wp:inline>
+          <wp:extent cx="2540000" cy="1270000"/>
+          <wp:docPr id="3" name="Right aligned image"/>
+          <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rId5"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
+        </wp:inline></w:drawing></w:r></w:p>
+        """ : ""
         let document = """
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-          <w:body><w:p><w:r><w:t>Before</w:t></w:r>\(drawing)<w:r><w:t>After</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId6"/></w:sectPr></w:body>
+          <w:body><w:p><w:r><w:t>Before</w:t></w:r>\(drawing)<w:r><w:t>After</w:t></w:r></w:p>\(rightAlignedInline)<w:sectPr><w:headerReference w:type="default" r:id="rId6"/></w:sectPr></w:body>
         </w:document>
         """
         let header = """

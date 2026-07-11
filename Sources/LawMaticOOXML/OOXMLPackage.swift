@@ -69,11 +69,23 @@ public struct OOXMLPackage: @unchecked Sendable {
         }
         let document = try OOXMLDocumentXML(data: mainData)
         let baseParagraphs = OOXMLDocumentXML.editorParagraphTexts(base.string)
-        guard baseParagraphs == document.plainParagraphTexts || baseParagraphs == document.paragraphTexts else {
+        let strippedBaseParagraphs = baseParagraphs.map {
+            OOXMLDocumentXML.removingSpecialCharacters(from: $0)
+        }
+        let strippedDocumentParagraphs = document.plainParagraphTexts.map {
+            OOXMLDocumentXML.removingSpecialCharacters(from: $0)
+        }
+        guard baseParagraphs == document.plainParagraphTexts
+                || baseParagraphs == document.paragraphTexts
+                || strippedBaseParagraphs == strippedDocumentParagraphs else {
             throw OOXMLPackageError.unsafeTextMapping
         }
 
         let mutable = NSMutableAttributedString(attributedString: base)
+        Self.normalizeSpecialCharacters(
+            in: mutable,
+            expectedParagraphs: document.plainParagraphTexts
+        )
         // Some OS versions import inline drawings while others discard them. We
         // normalize both paths and install our own stable attachments.
         let existingObjectRanges = (0..<mutable.length).compactMap { location -> NSRange? in
@@ -135,6 +147,17 @@ public struct OOXMLPackage: @unchecked Sendable {
                 attachment.bounds = CGRect(x: 0, y: 0, width: 0.1, height: 0.1)
             }
             let value = NSMutableAttributedString(attachment: attachment)
+            // AppKit omits the drawing but retains the paragraph terminator and
+            // its style. An image-only paragraph therefore needs to inherit the
+            // attributes at its insertion point; otherwise TextKit lays a right-
+            // or center-aligned Word image out as a default left-aligned object.
+            if mutable.length > 0 {
+                let attributeLocation = min(insertion.baseLocation, mutable.length - 1)
+                value.addAttributes(
+                    mutable.attributes(at: attributeLocation, effectiveRange: nil),
+                    range: NSRange(location: 0, length: value.length)
+                )
+            }
             value.addAttribute(
                 .ooxmlDrawingID,
                 value: image.id,
@@ -144,6 +167,62 @@ public struct OOXMLPackage: @unchecked Sendable {
         }
 
         return OOXMLEditorProjection(attributedString: mutable, images: images)
+    }
+
+    /// AppKit imports tabs and line breaks differently across macOS releases and
+    /// currently drops `w:cr` entirely. Normalize those characters from the OOXML
+    /// source while retaining the attributes of all ordinary text.
+    private static func normalizeSpecialCharacters(
+        in value: NSMutableAttributedString,
+        expectedParagraphs: [String]
+    ) {
+        let currentParagraphs = OOXMLDocumentXML.editorParagraphTexts(value.string)
+        guard currentParagraphs.count == expectedParagraphs.count else { return }
+
+        var paragraphRanges: [NSRange] = []
+        var location = 0
+        for (index, paragraph) in currentParagraphs.enumerated() {
+            let length = (paragraph as NSString).length
+            paragraphRanges.append(NSRange(location: location, length: length))
+            location += length
+            if index < currentParagraphs.count - 1 { location += 1 }
+        }
+
+        for index in expectedParagraphs.indices.reversed() {
+            let range = paragraphRanges[index]
+            let existing = value.string as NSString
+            let specialRanges = (0..<range.length).compactMap { offset -> NSRange? in
+                let character = existing.character(at: range.location + offset)
+                return character == 0x0009 || character == 0x000C || character == 0x2028
+                    ? NSRange(location: range.location + offset, length: 1)
+                    : nil
+            }
+            for specialRange in specialRanges.reversed() {
+                value.deleteCharacters(in: specialRange)
+            }
+
+            var plainOffset = 0
+            var insertedCount = 0
+            for character in expectedParagraphs[index] {
+                if character == "\t" || character == "\u{2028}" || character == "\u{000C}" {
+                    let insertionLocation = range.location + plainOffset + insertedCount
+                    let attributes: [NSAttributedString.Key: Any]
+                    if value.length > 0 {
+                        let probe = min(insertionLocation, value.length - 1)
+                        attributes = value.attributes(at: probe, effectiveRange: nil)
+                    } else {
+                        attributes = [:]
+                    }
+                    value.insert(
+                        NSAttributedString(string: String(character), attributes: attributes),
+                        at: insertionLocation
+                    )
+                    insertedCount += (String(character) as NSString).length
+                } else {
+                    plainOffset += (String(character) as NSString).length
+                }
+            }
+        }
     }
 
     public func applying(

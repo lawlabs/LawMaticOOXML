@@ -120,7 +120,7 @@ enum OOXMLImageCatalog {
             var result: [OOXMLImageDescriptor] = []
             for (paragraphIndex, paragraph) in paragraphNodes.enumerated() {
                 let contentNodes = try paragraph.nodes(
-                    forXPath: ".//*[local-name()='t' or local-name()='drawing']"
+                    forXPath: ".//*[local-name()='t' or local-name()='drawing' or local-name()='tab' or local-name()='br' or local-name()='cr']"
                 )
                 var textOffset = 0
                 for node in contentNodes {
@@ -128,6 +128,12 @@ enum OOXMLImageCatalog {
                     if element.lmLocalName == "t" {
                         if element.lmFirstAncestor(localName: "drawing") != nil { continue }
                         textOffset += ((element.stringValue ?? "") as NSString).length
+                        continue
+                    }
+                    if let localName = element.lmLocalName,
+                       ["tab", "br", "cr"].contains(localName),
+                       element.lmFirstAncestor(localName: "drawing") == nil {
+                        textOffset += 1
                         continue
                     }
 

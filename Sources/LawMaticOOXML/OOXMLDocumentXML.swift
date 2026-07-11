@@ -6,15 +6,19 @@ struct OOXMLDocumentXML {
         let run: XMLElement?
         let originalText: String
         let logicalOffsetUTF16: Int
+        let segmentIndex: Int
     }
 
     private struct Paragraph {
         let element: XMLElement
         let slots: [TextSlot]
         let logicalText: String
+        let boundaryCharacters: [Character]
 
         var text: String { logicalText }
-        var plainText: String { slots.map(\.originalText).joined() }
+        var plainText: String {
+            logicalText.replacingOccurrences(of: OOXMLImageCatalog.objectCharacter, with: "")
+        }
 
         var isStructurallySimple: Bool {
             for child in element.children?.compactMap({ $0 as? XMLElement }) ?? [] {
@@ -22,7 +26,7 @@ struct OOXMLDocumentXML {
                 case "pPr", "proofErr":
                     continue
                 case "r":
-                    let allowedRunChildren: Set<String> = ["rPr", "t"]
+                    let allowedRunChildren: Set<String> = ["rPr", "t", "tab", "br", "cr"]
                     let names = child.children?.compactMap { ($0 as? XMLElement)?.localElementName } ?? []
                     if names.contains(where: { !allowedRunChildren.contains($0) }) { return false }
                 default:
@@ -42,32 +46,49 @@ struct OOXMLDocumentXML {
         paragraphs = try nodes.compactMap { node in
             guard let paragraphElement = node as? XMLElement else { return nil }
             let contentNodes = try paragraphElement.nodes(
-                forXPath: ".//*[local-name()='t' or local-name()='drawing']"
+                forXPath: ".//*[local-name()='t' or local-name()='drawing' or local-name()='tab' or local-name()='br' or local-name()='cr']"
             )
             var logicalText = ""
             var logicalOffset = 0
+            var segmentIndex = 0
             var slots: [TextSlot] = []
+            var boundaries: [Character] = []
             for contentNode in contentNodes {
                 guard let element = contentNode as? XMLElement else { continue }
+                if element.firstAncestor(localName: "drawing") != nil { continue }
                 if element.localElementName == "drawing" {
                     logicalText += OOXMLImageCatalog.objectCharacter
                     logicalOffset += 1
+                    boundaries.append(Character(OOXMLImageCatalog.objectCharacter))
+                    segmentIndex += 1
                     continue
                 }
-                if element.firstAncestor(localName: "drawing") != nil { continue }
+                if let specialCharacter = Self.editorCharacter(for: element) {
+                    logicalText.append(specialCharacter)
+                    logicalOffset += (String(specialCharacter) as NSString).length
+                    boundaries.append(specialCharacter)
+                    segmentIndex += 1
+                    continue
+                }
                 let value = element.stringValue ?? ""
                 slots.append(
                     TextSlot(
                         element: element,
                         run: element.firstAncestor(localName: "r"),
                         originalText: value,
-                        logicalOffsetUTF16: logicalOffset
+                        logicalOffsetUTF16: logicalOffset,
+                        segmentIndex: segmentIndex
                     )
                 )
                 logicalText += value
                 logicalOffset += (value as NSString).length
             }
-            return Paragraph(element: paragraphElement, slots: slots, logicalText: logicalText)
+            return Paragraph(
+                element: paragraphElement,
+                slots: slots,
+                logicalText: logicalText,
+                boundaryCharacters: boundaries
+            )
         }
     }
 
@@ -98,14 +119,51 @@ struct OOXMLDocumentXML {
             guard Self.objectCharacters(in: paragraph.text) == Self.objectCharacters(in: newText) else {
                 throw OOXMLPackageError.unsafeDrawingEdit
             }
-            let newPlainText = newText.replacingOccurrences(
-                of: OOXMLImageCatalog.objectCharacter,
-                with: ""
-            )
-            let slotTexts = Self.redistribute(
-                oldSlotTexts: paragraph.slots.map(\.originalText),
-                newText: newPlainText
-            )
+            let newBoundaries = Self.boundaryCharacters(in: newText)
+            let newSegments = Self.textSegments(in: newText, boundaries: newBoundaries)
+            let needsNewTextSlot = newSegments.indices.contains { segmentIndex in
+                !newSegments[segmentIndex].isEmpty
+                    && !paragraph.slots.contains { $0.segmentIndex == segmentIndex }
+            }
+            if newBoundaries != paragraph.boundaryCharacters || needsNewTextSlot {
+                guard !newText.contains(OOXMLImageCatalog.objectCharacter),
+                      paragraph.isStructurallySimple else {
+                    throw OOXMLPackageError.unsafeStructuralParagraphEdit
+                }
+                replaceSimpleContent(
+                    of: paragraph,
+                    with: newText,
+                    paragraphIndex: index,
+                    snapshot: edited
+                )
+                originalGlobalUTF16Offset += (paragraph.text as NSString).length
+                editedGlobalUTF16Offset += (newText as NSString).length
+                if index < paragraphs.count - 1 {
+                    originalGlobalUTF16Offset += 1
+                    editedGlobalUTF16Offset += 1
+                }
+                continue
+            }
+
+            var slotTexts = Array(repeating: "", count: paragraph.slots.count)
+            for segmentIndex in 0...paragraph.boundaryCharacters.count {
+                let indices = paragraph.slots.indices.filter {
+                    paragraph.slots[$0].segmentIndex == segmentIndex
+                }
+                guard !indices.isEmpty else {
+                    if !(newSegments[safe: segmentIndex] ?? "").isEmpty {
+                        throw OOXMLPackageError.unsafeTextMapping
+                    }
+                    continue
+                }
+                let redistributed = Self.redistribute(
+                    oldSlotTexts: indices.map { paragraph.slots[$0].originalText },
+                    newText: newSegments[safe: segmentIndex] ?? ""
+                )
+                for (offset, slotIndex) in indices.enumerated() {
+                    slotTexts[slotIndex] = redistributed[offset]
+                }
+            }
 
             for (slotIndex, slot) in paragraph.slots.enumerated() {
                 let value = slotTexts[slotIndex]
@@ -285,10 +343,40 @@ struct OOXMLDocumentXML {
         return paragraph
     }
 
+    private func replaceSimpleContent(
+        of paragraph: Paragraph,
+        with text: String,
+        paragraphIndex: Int,
+        snapshot: OOXMLEditorSnapshot
+    ) {
+        let replacement = Self.makeParagraph(
+            text: text,
+            paragraphIndex: paragraphIndex,
+            snapshot: snapshot,
+            template: paragraph
+        )
+        let oldContent = (paragraph.element.children ?? []).filter {
+            ($0 as? XMLElement)?.localElementName != "pPr"
+        }
+        oldContent.forEach { $0.detach() }
+        for child in (replacement.children ?? []).filter({
+            ($0 as? XMLElement)?.localElementName != "pPr"
+        }) {
+            child.detach()
+            paragraph.element.addChild(child)
+        }
+    }
+
     static func editorParagraphTexts(_ text: String) -> [String] {
         var values = text.components(separatedBy: "\n")
         if values.last == "" { values.removeLast() }
         return values.isEmpty ? [""] : values
+    }
+
+    static func removingSpecialCharacters(from value: String) -> String {
+        String(value.filter {
+            $0 != "\t" && $0 != "\u{2028}" && $0 != "\u{000C}"
+        })
     }
 
     private static func utf16Offset(ofSlot index: Int, in values: [String]) -> Int {
@@ -300,6 +388,42 @@ struct OOXMLDocumentXML {
         return (0..<string.length)
             .map { string.character(at: $0) }
             .filter { $0 == 0xFFFC }
+    }
+
+    private static func editorCharacter(for element: XMLElement) -> Character? {
+        switch element.localElementName {
+        case "tab":
+            return "\t"
+        case "br":
+            return element.attribute(forName: "w:type")?.stringValue == "page" ? "\u{000C}" : "\u{2028}"
+        case "cr":
+            return "\u{2028}"
+        default:
+            return nil
+        }
+    }
+
+    private static func boundaryCharacters(in value: String) -> [Character] {
+        value.filter {
+            $0 == Character(OOXMLImageCatalog.objectCharacter)
+                || $0 == "\t"
+                || $0 == "\u{2028}"
+                || $0 == "\u{000C}"
+        }
+    }
+
+    private static func textSegments(in value: String, boundaries: [Character]) -> [String] {
+        var result = [""]
+        var boundaryIndex = 0
+        for character in value {
+            if boundaryIndex < boundaries.count, character == boundaries[boundaryIndex] {
+                result.append("")
+                boundaryIndex += 1
+            } else {
+                result[result.count - 1].append(character)
+            }
+        }
+        return result
     }
 
     private static func logicalOffset(forPlainUTF16Offset target: Int, in logicalText: String) -> Int {
@@ -396,9 +520,32 @@ private extension XMLElement {
     func addTextRun(value: String, style: OOXMLEditorTextStyle) {
         let run = XMLElement(name: "w:r")
         run.apply(style: style)
-        let text = XMLElement(name: "w:t", stringValue: value)
-        text.setXMLSpacePreserveIfNeeded(for: value)
-        run.addChild(text)
+        var bufferedText = ""
+        func flushText() {
+            guard !bufferedText.isEmpty else { return }
+            let text = XMLElement(name: "w:t", stringValue: bufferedText)
+            text.setXMLSpacePreserveIfNeeded(for: bufferedText)
+            run.addChild(text)
+            bufferedText = ""
+        }
+        for character in value {
+            switch character {
+            case "\t":
+                flushText()
+                run.addChild(XMLElement(name: "w:tab"))
+            case "\u{2028}":
+                flushText()
+                run.addChild(XMLElement(name: "w:br"))
+            case "\u{000C}":
+                flushText()
+                let pageBreak = XMLElement(name: "w:br")
+                pageBreak.setWordAttribute("type", value: "page")
+                run.addChild(pageBreak)
+            default:
+                bufferedText.append(character)
+            }
+        }
+        flushText()
         addChild(run)
     }
 
@@ -494,5 +641,11 @@ private extension XMLElement {
         let spacing = properties.ensureChild(qualifiedName: "w:spacing")
         spacing.setWordAttribute("before", value: String(Int((style.spacingBeforePoints * 20).rounded())))
         spacing.setWordAttribute("after", value: String(Int((style.spacingAfterPoints * 20).rounded())))
+    }
+}
+
+private extension Collection {
+    subscript(safe index: Index) -> Element? {
+        indices.contains(index) ? self[index] : nil
     }
 }
