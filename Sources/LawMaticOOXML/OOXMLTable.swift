@@ -18,6 +18,54 @@ public struct OOXMLTableBorder: Equatable, Sendable {
     }
 }
 
+public enum OOXMLTableLayoutMode: String, Equatable, Sendable {
+    case automatic
+    case fixed
+}
+
+public enum OOXMLTableAlignment: String, Equatable, Sendable {
+    case left
+    case center
+    case right
+}
+
+public enum OOXMLTableRowHeightRule: String, Equatable, Sendable {
+    case automatic
+    case atLeast
+    case exact
+}
+
+public enum OOXMLTableCellVerticalAlignment: String, Equatable, Sendable {
+    case top
+    case center
+    case bottom
+}
+
+public struct OOXMLTableRow: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let index: Int
+    public let heightPoints: Double?
+    public let heightRule: OOXMLTableRowHeightRule
+    public let preventsPageBreak: Bool
+    public let repeatsAsHeader: Bool
+
+    public init(
+        id: String,
+        index: Int,
+        heightPoints: Double?,
+        heightRule: OOXMLTableRowHeightRule,
+        preventsPageBreak: Bool,
+        repeatsAsHeader: Bool
+    ) {
+        self.id = id
+        self.index = index
+        self.heightPoints = heightPoints
+        self.heightRule = heightRule
+        self.preventsPageBreak = preventsPageBreak
+        self.repeatsAsHeader = repeatsAsHeader
+    }
+}
+
 public struct OOXMLTableCell: Equatable, Sendable, Identifiable {
     public let id: String
     public let row: Int
@@ -29,6 +77,7 @@ public struct OOXMLTableCell: Equatable, Sendable, Identifiable {
     public let fillRGB: String?
     public let marginsPoints: [Double]
     public let borders: [OOXMLTableBorder?]
+    public let verticalAlignment: OOXMLTableCellVerticalAlignment
 
     public init(
         id: String,
@@ -40,7 +89,8 @@ public struct OOXMLTableCell: Equatable, Sendable, Identifiable {
         widthPoints: Double,
         fillRGB: String?,
         marginsPoints: [Double],
-        borders: [OOXMLTableBorder?]
+        borders: [OOXMLTableBorder?],
+        verticalAlignment: OOXMLTableCellVerticalAlignment = .top
     ) {
         self.id = id
         self.row = row
@@ -52,6 +102,7 @@ public struct OOXMLTableCell: Equatable, Sendable, Identifiable {
         self.fillRGB = fillRGB
         self.marginsPoints = marginsPoints
         self.borders = borders
+        self.verticalAlignment = verticalAlignment
     }
 }
 
@@ -59,13 +110,36 @@ public struct OOXMLTableDescriptor: Equatable, Sendable, Identifiable {
     public let id: String
     public let columnWidthsPoints: [Double]
     public let rowCount: Int
+    public let rows: [OOXMLTableRow]
     public let cells: [OOXMLTableCell]
+    public let widthPoints: Double
+    public let layoutMode: OOXMLTableLayoutMode
+    public let alignment: OOXMLTableAlignment
+    public let indentPoints: Double
+    public let availableWidthPoints: Double
 
-    public init(id: String, columnWidthsPoints: [Double], rowCount: Int, cells: [OOXMLTableCell]) {
+    public init(
+        id: String,
+        columnWidthsPoints: [Double],
+        rowCount: Int,
+        rows: [OOXMLTableRow] = [],
+        cells: [OOXMLTableCell],
+        widthPoints: Double? = nil,
+        layoutMode: OOXMLTableLayoutMode = .automatic,
+        alignment: OOXMLTableAlignment = .left,
+        indentPoints: Double = 0,
+        availableWidthPoints: Double? = nil
+    ) {
         self.id = id
         self.columnWidthsPoints = columnWidthsPoints
         self.rowCount = rowCount
+        self.rows = rows
         self.cells = cells
+        self.widthPoints = widthPoints ?? columnWidthsPoints.reduce(0, +)
+        self.layoutMode = layoutMode
+        self.alignment = alignment
+        self.indentPoints = indentPoints
+        self.availableWidthPoints = availableWidthPoints ?? columnWidthsPoints.reduce(0, +)
     }
 }
 
@@ -73,6 +147,15 @@ public struct OOXMLTableCatalog: Equatable, Sendable {
     public let tables: [OOXMLTableDescriptor]
     public init(tables: [OOXMLTableDescriptor] = []) { self.tables = tables }
     public static let empty = OOXMLTableCatalog()
+}
+
+public enum OOXMLTableStructureEdit: Equatable, Sendable {
+    case insertRowBefore
+    case insertRowAfter
+    case deleteRow
+    case insertColumnBefore
+    case insertColumnAfter
+    case deleteColumn
 }
 
 extension OOXMLPackage {
@@ -93,6 +176,7 @@ extension OOXMLPackage {
         let tableNodes = try document.nodes(
             forXPath: "//*[local-name()='body']//*[local-name()='tbl' and not(ancestor::*[local-name()='tbl'])]"
         ).compactMap { $0 as? XMLElement }
+        let availableWidth = (try? documentLayout().primaryPageLayout.contentWidthPoints) ?? 468
         var tables: [OOXMLTableDescriptor] = []
         for (tableIndex, table) in tableNodes.enumerated() {
             let grid = table.lmTableChild("tblGrid")?.children?.compactMap { $0 as? XMLElement }
@@ -111,6 +195,24 @@ extension OOXMLPackage {
                 tableProperties?.lmTableChild("tblCellMar"),
                 inherited: styled.margins
             )
+            let tableWidth = Self.readTableWidth(
+                tableProperties?.lmTableChild("tblW") ?? styled.width,
+                availableWidth: availableWidth,
+                fallback: grid.reduce(0, +)
+            )
+            let layoutValue = tableProperties?.lmTableChild("tblLayout")?.lmTableAttribute("type")
+                ?? styled.layout
+            let layoutMode: OOXMLTableLayoutMode = layoutValue == "fixed" ? .fixed : .automatic
+            let alignmentValue = tableProperties?.lmTableChild("jc")?.lmTableAttribute("val")
+                ?? styled.alignment
+            let alignment: OOXMLTableAlignment
+            switch alignmentValue {
+            case "center": alignment = .center
+            case "right", "end": alignment = .right
+            default: alignment = .left
+            }
+            let indent = tableProperties?.lmTableChild("tblInd")?.lmTableTwips("w")
+                ?? styled.indent
             let tableColumnCount = max(
                 1,
                 grid.count,
@@ -134,8 +236,9 @@ extension OOXMLPackage {
                 let fill: String?
                 let margins: [Double]
                 let borders: [OOXMLTableBorder?]
+                let verticalAlignment: OOXMLTableCellVerticalAlignment
 
-                init(row: Int, column: Int, columnSpan: Int, paragraphs: [Int], width: Double, fill: String?, margins: [Double], borders: [OOXMLTableBorder?]) {
+                init(row: Int, column: Int, columnSpan: Int, paragraphs: [Int], width: Double, fill: String?, margins: [Double], borders: [OOXMLTableBorder?], verticalAlignment: OOXMLTableCellVerticalAlignment) {
                     self.row = row
                     self.column = column
                     self.columnSpan = columnSpan
@@ -144,6 +247,7 @@ extension OOXMLPackage {
                     self.fill = fill
                     self.margins = margins
                     self.borders = borders
+                    self.verticalAlignment = verticalAlignment
                 }
             }
 
@@ -177,6 +281,12 @@ extension OOXMLPackage {
                         properties?.lmTableChild("tcBorders"),
                         inherited: inheritedBorders
                     )
+                    let verticalAlignment: OOXMLTableCellVerticalAlignment
+                    switch properties?.lmTableChild("vAlign")?.lmTableAttribute("val") {
+                    case "center": verticalAlignment = .center
+                    case "bottom": verticalAlignment = .bottom
+                    default: verticalAlignment = .top
+                    }
 
                     if merge != nil, mergeValue == nil || mergeValue == "continue",
                        let existing = activeVertical[column] {
@@ -191,7 +301,8 @@ extension OOXMLPackage {
                             width: width,
                             fill: fill,
                             margins: margins,
-                            borders: borders
+                            borders: borders,
+                            verticalAlignment: verticalAlignment
                         )
                         cells.append(cell)
                         if mergeValue == "restart" {
@@ -212,10 +323,29 @@ extension OOXMLPackage {
                 ? Array(repeating: 72.0, count: inferredColumns)
                 : grid
             let tableID = "table-\(tableIndex)"
+            let rowDescriptors = rows.enumerated().map { rowIndex, row in
+                let properties = row.lmTableChild("trPr")
+                let height = properties?.lmTableChild("trHeight")
+                let rule: OOXMLTableRowHeightRule
+                switch height?.lmTableAttribute("hRule") {
+                case "exact": rule = .exact
+                case "atLeast": rule = .atLeast
+                default: rule = .automatic
+                }
+                return OOXMLTableRow(
+                    id: "\(tableID)-row-\(rowIndex)",
+                    index: rowIndex,
+                    heightPoints: height?.lmTableTwips("val"),
+                    heightRule: rule,
+                    preventsPageBreak: properties?.lmTableChild("cantSplit") != nil,
+                    repeatsAsHeader: properties?.lmTableChild("tblHeader") != nil
+                )
+            }
             tables.append(OOXMLTableDescriptor(
                 id: tableID,
                 columnWidthsPoints: widths,
                 rowCount: rows.count,
+                rows: rowDescriptors,
                 cells: cells.enumerated().map { ordinal, cell in
                     OOXMLTableCell(
                         id: "\(tableID)-cell-\(ordinal)",
@@ -227,9 +357,15 @@ extension OOXMLPackage {
                         widthPoints: cell.width,
                         fillRGB: cell.fill,
                         marginsPoints: cell.margins,
-                        borders: cell.borders
+                        borders: cell.borders,
+                        verticalAlignment: cell.verticalAlignment
                     )
-                }
+                },
+                widthPoints: tableWidth,
+                layoutMode: layoutMode,
+                alignment: alignment,
+                indentPoints: indent,
+                availableWidthPoints: availableWidth
             ))
         }
         return OOXMLTableCatalog(tables: tables)
@@ -288,6 +424,324 @@ extension OOXMLPackage {
         return try Self.createArchive(parts: updatedParts)
     }
 
+    /// Performs a structural edit directly on `word/document.xml`. The first
+    /// version is grid-aware for horizontal `gridSpan` cells. Vertical merges
+    /// and nested tables remain protected because guessing how a structural
+    /// edit should cross them would risk changing document semantics.
+    public func editingTableStructure(
+        tableID: String,
+        row: Int,
+        column: Int,
+        edit: OOXMLTableStructureEdit
+    ) throws -> Data {
+        guard let data = parts[Self.mainDocumentPath],
+              let tableIndex = Int(tableID.split(separator: "-").last ?? ""),
+              row >= 0, column >= 0 else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+        let document = try XMLDocument(data: data, options: [.nodePreserveAll])
+        let tables = try document.nodes(
+            forXPath: "//*[local-name()='body']//*[local-name()='tbl' and not(ancestor::*[local-name()='tbl'])]"
+        ).compactMap { $0 as? XMLElement }
+        guard tables.indices.contains(tableIndex) else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+        let table = tables[tableIndex]
+        guard let grid = table.lmTableChild("tblGrid") else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+        var gridColumns = grid.children?.compactMap { $0 as? XMLElement }
+            .filter { $0.lmTableLocalName == "gridCol" } ?? []
+        var rows = table.children?.compactMap { $0 as? XMLElement }
+            .filter { $0.lmTableLocalName == "tr" } ?? []
+        guard !gridColumns.isEmpty, rows.indices.contains(row), gridColumns.indices.contains(column) else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+
+        func cells(in row: XMLElement) -> [XMLElement] {
+            row.children?.compactMap { $0 as? XMLElement }
+                .filter { $0.lmTableLocalName == "tc" } ?? []
+        }
+        func columnSpan(of cell: XMLElement) -> Int {
+            max(1, cell.lmTableChild("tcPr")?.lmTableChild("gridSpan")?.lmTableIntValue ?? 1)
+        }
+        let isRectangular = rows.allSatisfy { tableRow in
+            let rowCells = cells(in: tableRow)
+            let coversWholeGrid = rowCells.reduce(0) { $0 + columnSpan(of: $1) } == gridColumns.count
+            return coversWholeGrid && rowCells.allSatisfy { cell in
+                let properties = cell.lmTableChild("tcPr")
+                let hasMerge = properties?.lmTableChild("vMerge") != nil
+                let hasNestedTable = ((try? cell.nodes(forXPath: ".//*[local-name()='tbl']"))?.isEmpty == false)
+                return !hasMerge && !hasNestedTable
+            }
+        }
+        guard isRectangular else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+
+        func rawWidth(_ gridColumn: XMLElement) -> Int {
+            max(1, Int(gridColumn.lmTableAttribute("w") ?? "") ?? 1_440)
+        }
+        func setCellWidth(_ cell: XMLElement, twips: Int) {
+            let properties: XMLElement
+            if let existing = cell.lmTableChild("tcPr") {
+                properties = existing
+            } else {
+                properties = XMLElement(name: "w:tcPr")
+                cell.insertChild(properties, at: 0)
+            }
+            let width: XMLElement
+            if let existing = properties.lmTableChild("tcW") {
+                width = existing
+            } else {
+                width = XMLElement(name: "w:tcW")
+                properties.insertChild(width, at: 0)
+            }
+            width.lmSetTableAttribute("w", value: String(max(1, twips)))
+            width.lmSetTableAttribute("type", value: "dxa")
+        }
+        func setColumnSpan(_ cell: XMLElement, span: Int) {
+            let properties: XMLElement
+            if let existing = cell.lmTableChild("tcPr") {
+                properties = existing
+            } else {
+                properties = XMLElement(name: "w:tcPr")
+                cell.insertChild(properties, at: 0)
+            }
+            if span <= 1 {
+                properties.lmRemoveTableChildren(named: ["gridSpan"])
+            } else if let existing = properties.lmTableChild("gridSpan") {
+                existing.lmSetTableAttribute("val", value: String(span))
+            } else {
+                let gridSpan = XMLElement(name: "w:gridSpan")
+                gridSpan.lmAddTableAttribute("val", value: String(span))
+                properties.addChild(gridSpan)
+            }
+        }
+        func emptyCell(copying template: XMLElement, widthTwips: Int, span: Int = 1) -> XMLElement {
+            let cell = XMLElement(name: "w:tc")
+            if let properties = template.lmTableChild("tcPr")?.copy() as? XMLElement {
+                properties.lmRemoveTableChildren(named: ["gridSpan", "vMerge"])
+                cell.addChild(properties)
+            }
+            setColumnSpan(cell, span: span)
+            setCellWidth(cell, twips: widthTwips)
+            cell.addChild(XMLElement(name: "w:p"))
+            return cell
+        }
+        func cellRanges(in row: XMLElement) -> [(cell: XMLElement, range: Range<Int>)] {
+            var start = 0
+            return cells(in: row).map { cell in
+                let end = start + columnSpan(of: cell)
+                defer { start = end }
+                return (cell, start..<end)
+            }
+        }
+        func emptyRow(copying template: XMLElement) -> XMLElement {
+            let newRow = XMLElement(name: "w:tr")
+            if let properties = template.lmTableChild("trPr")?.copy() as? XMLElement {
+                // A newly inserted body row must not silently become another
+                // repeating header merely because it copied the first row.
+                properties.lmRemoveTableChildren(named: ["tblHeader"])
+                newRow.addChild(properties)
+            }
+            for item in cellRanges(in: template) {
+                let width = item.range.reduce(0) { $0 + rawWidth(gridColumns[$1]) }
+                newRow.addChild(emptyCell(
+                    copying: item.cell,
+                    widthTwips: width,
+                    span: item.range.count
+                ))
+            }
+            return newRow
+        }
+        func synchronizeCellWidths(in row: XMLElement, gridWidths: [Int]) {
+            for item in cellRanges(in: row) {
+                let width = item.range.reduce(0) { partial, index in
+                    partial + (gridWidths.indices.contains(index) ? gridWidths[index] : 0)
+                }
+                setCellWidth(item.cell, twips: width)
+            }
+        }
+
+        switch edit {
+        case .insertRowBefore, .insertRowAfter:
+            let insertionRow = edit == .insertRowBefore ? row : row + 1
+            guard let childIndex = table.children?.firstIndex(where: { $0 === rows[row] }) else {
+                throw OOXMLPackageError.unsupportedTableStructureEdit
+            }
+            table.insertChild(
+                emptyRow(copying: rows[row]),
+                at: childIndex + (insertionRow > row ? 1 : 0)
+            )
+        case .deleteRow:
+            guard rows.count > 1 else { throw OOXMLPackageError.unsupportedTableStructureEdit }
+            rows[row].detach()
+        case .insertColumnBefore, .insertColumnAfter:
+            guard let selected = cellRanges(in: rows[row]).first(where: { $0.range.lowerBound == column })
+                ?? cellRanges(in: rows[row]).first(where: { $0.range.contains(column) }) else {
+                throw OOXMLPackageError.unsupportedTableStructureEdit
+            }
+            let insertAfter = edit == .insertColumnAfter
+            let insertionColumn = insertAfter ? selected.range.upperBound : selected.range.lowerBound
+            let sourceColumn = insertAfter ? insertionColumn - 1 : insertionColumn
+            guard gridColumns.indices.contains(sourceColumn) else {
+                throw OOXMLPackageError.unsupportedTableStructureEdit
+            }
+            let originalWidth = rawWidth(gridColumns[sourceColumn])
+            let firstWidth = max(1, originalWidth / 2)
+            let secondWidth = max(1, originalWidth - firstWidth)
+            gridColumns[sourceColumn].lmSetTableAttribute(
+                "w",
+                value: String(insertAfter ? firstWidth : secondWidth)
+            )
+            let newGridColumn = XMLElement(name: "w:gridCol")
+            newGridColumn.lmAddTableAttribute(
+                "w",
+                value: String(insertAfter ? secondWidth : firstWidth)
+            )
+            guard let gridChildIndex = grid.children?.firstIndex(where: { $0 === gridColumns[sourceColumn] }) else {
+                throw OOXMLPackageError.unsupportedTableStructureEdit
+            }
+            grid.insertChild(newGridColumn, at: gridChildIndex + (insertAfter ? 1 : 0))
+            for tableRow in rows {
+                let ranges = cellRanges(in: tableRow)
+                if let spanning = ranges.first(where: {
+                    $0.range.lowerBound < insertionColumn && insertionColumn < $0.range.upperBound
+                }) {
+                    setColumnSpan(spanning.cell, span: spanning.range.count + 1)
+                    continue
+                }
+                let insertionCellIndex = ranges.firstIndex(where: {
+                    $0.range.lowerBound >= insertionColumn
+                }) ?? ranges.count
+                let templateIndex = min(
+                    max(0, insertAfter ? insertionCellIndex - 1 : insertionCellIndex),
+                    ranges.count - 1
+                )
+                let template = ranges[templateIndex].cell
+                let directCells = cells(in: tableRow)
+                let referenceCell: XMLElement
+                let insertDirectIndex: Int
+                if insertionCellIndex < directCells.count {
+                    referenceCell = directCells[insertionCellIndex]
+                    insertDirectIndex = tableRow.children?.firstIndex(where: { $0 === referenceCell }) ?? 0
+                } else if let last = directCells.last,
+                          let lastIndex = tableRow.children?.firstIndex(where: { $0 === last }) {
+                    referenceCell = last
+                    insertDirectIndex = lastIndex + 1
+                } else {
+                    throw OOXMLPackageError.unsupportedTableStructureEdit
+                }
+                tableRow.insertChild(
+                    emptyCell(
+                        copying: template,
+                        widthTwips: insertAfter ? secondWidth : firstWidth
+                    ),
+                    at: insertDirectIndex
+                )
+            }
+            gridColumns = grid.children?.compactMap { $0 as? XMLElement }
+                .filter { $0.lmTableLocalName == "gridCol" } ?? []
+            let updatedWidths = gridColumns.map(rawWidth)
+            rows.forEach { synchronizeCellWidths(in: $0, gridWidths: updatedWidths) }
+        case .deleteColumn:
+            guard gridColumns.count > 1 else { throw OOXMLPackageError.unsupportedTableStructureEdit }
+            let selectedColumn = min(column, gridColumns.count - 1)
+            let recipientColumn = selectedColumn == 0 ? 1 : selectedColumn - 1
+            let combinedWidth = rawWidth(gridColumns[selectedColumn]) + rawWidth(gridColumns[recipientColumn])
+            gridColumns[recipientColumn].lmSetTableAttribute("w", value: String(combinedWidth))
+            gridColumns[selectedColumn].detach()
+            for tableRow in rows {
+                guard let covering = cellRanges(in: tableRow).first(where: {
+                    $0.range.contains(selectedColumn)
+                }) else {
+                    throw OOXMLPackageError.unsupportedTableStructureEdit
+                }
+                if covering.range.count > 1 {
+                    setColumnSpan(covering.cell, span: covering.range.count - 1)
+                } else {
+                    covering.cell.detach()
+                }
+            }
+            gridColumns = grid.children?.compactMap { $0 as? XMLElement }
+                .filter { $0.lmTableLocalName == "gridCol" } ?? []
+            let updatedWidths = gridColumns.map(rawWidth)
+            rows.forEach { synchronizeCellWidths(in: $0, gridWidths: updatedWidths) }
+        }
+
+        // Keep local arrays alive only while validating/mutating the original DOM.
+        gridColumns.removeAll(keepingCapacity: false)
+        rows.removeAll(keepingCapacity: false)
+        var updatedParts = parts
+        updatedParts[Self.mainDocumentPath] = document.xmlData(options: [.nodePreserveAll])
+        return try Self.createArchive(parts: updatedParts)
+    }
+
+    /// Moves one internal grid boundary without changing the total table width.
+    /// Cell preferred widths are recomputed from the grid, including cells that
+    /// horizontally span either resized column.
+    public func resizingTableColumn(
+        tableID: String,
+        boundaryAfterColumn column: Int,
+        deltaPoints: Double,
+        minimumColumnWidthPoints: Double = 18
+    ) throws -> Data {
+        guard let data = parts[Self.mainDocumentPath],
+              let tableIndex = Int(tableID.split(separator: "-").last ?? ""),
+              column >= 0 else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+        let document = try XMLDocument(data: data, options: [.nodePreserveAll])
+        let tables = try document.nodes(
+            forXPath: "//*[local-name()='body']//*[local-name()='tbl' and not(ancestor::*[local-name()='tbl'])]"
+        ).compactMap { $0 as? XMLElement }
+        guard tables.indices.contains(tableIndex),
+              let grid = tables[tableIndex].lmTableChild("tblGrid") else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+        let gridColumns = grid.children?.compactMap { $0 as? XMLElement }
+            .filter { $0.lmTableLocalName == "gridCol" } ?? []
+        guard column + 1 < gridColumns.count else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+        let rawWidths = gridColumns.map {
+            max(1, Int($0.lmTableAttribute("w") ?? "") ?? 1_440)
+        }
+        let minimum = max(1, Int((minimumColumnWidthPoints * 20).rounded()))
+        let requestedDelta = Int((deltaPoints * 20).rounded())
+        let delta = min(
+            max(requestedDelta, minimum - rawWidths[column]),
+            rawWidths[column + 1] - minimum
+        )
+        guard delta != 0 else { return originalData }
+        var updatedWidths = rawWidths
+        updatedWidths[column] += delta
+        updatedWidths[column + 1] -= delta
+        gridColumns[column].lmSetTableAttribute("w", value: String(updatedWidths[column]))
+        gridColumns[column + 1].lmSetTableAttribute("w", value: String(updatedWidths[column + 1]))
+
+        let rows = tables[tableIndex].children?.compactMap { $0 as? XMLElement }
+            .filter { $0.lmTableLocalName == "tr" } ?? []
+        for row in rows {
+            var start = 0
+            let cells = row.children?.compactMap { $0 as? XMLElement }
+                .filter { $0.lmTableLocalName == "tc" } ?? []
+            for cell in cells {
+                let span = max(1, cell.lmTableChild("tcPr")?
+                    .lmTableChild("gridSpan")?.lmTableIntValue ?? 1)
+                let end = min(updatedWidths.count, start + span)
+                let width = updatedWidths[start..<end].reduce(0, +)
+                Self.setPreferredCellWidth(cell, twips: width)
+                start = end
+            }
+        }
+
+        var updatedParts = parts
+        updatedParts[Self.mainDocumentPath] = document.xmlData(options: [.nodePreserveAll])
+        return try Self.createArchive(parts: updatedParts)
+    }
+
     private static func makeTable(rows: Int, columns: Int, totalWidthTwips: Int) -> XMLElement {
         let table = XMLElement(name: "w:tbl")
         let properties = XMLElement(name: "w:tblPr")
@@ -334,6 +788,25 @@ extension OOXMLPackage {
         return table
     }
 
+    private static func setPreferredCellWidth(_ cell: XMLElement, twips: Int) {
+        let properties: XMLElement
+        if let existing = cell.lmTableChild("tcPr") {
+            properties = existing
+        } else {
+            properties = XMLElement(name: "w:tcPr")
+            cell.insertChild(properties, at: 0)
+        }
+        let width: XMLElement
+        if let existing = properties.lmTableChild("tcW") {
+            width = existing
+        } else {
+            width = XMLElement(name: "w:tcW")
+            properties.insertChild(width, at: 0)
+        }
+        width.lmSetTableAttribute("w", value: String(max(1, twips)))
+        width.lmSetTableAttribute("type", value: "dxa")
+    }
+
     private static func readMargins(_ element: XMLElement?, inherited: [Double] = [4, 4, 4, 4]) -> [Double] {
         let names = ["left", "top", "right", "bottom"]
         return names.enumerated().map { index, name in
@@ -344,6 +817,10 @@ extension OOXMLPackage {
     private struct ResolvedTableStyle {
         var margins: [Double] = [4, 4, 4, 4]
         var borders: [String: OOXMLTableBorder] = [:]
+        var width: XMLElement?
+        var layout: String?
+        var alignment: String?
+        var indent: Double = 0
     }
 
     private static func tableStyleProperties(
@@ -374,9 +851,38 @@ extension OOXMLPackage {
                 properties?.lmTableChild("tblBorders"),
                 inherited: result.borders
             )
+            if let width = properties?.lmTableChild("tblW") {
+                result.width = width.copy() as? XMLElement
+            }
+            result.layout = properties?.lmTableChild("tblLayout")?.lmTableAttribute("type")
+                ?? result.layout
+            result.alignment = properties?.lmTableChild("jc")?.lmTableAttribute("val")
+                ?? result.alignment
+            result.indent = properties?.lmTableChild("tblInd")?.lmTableTwips("w")
+                ?? result.indent
             return result
         }
         return resolve(styleID, visited: [])
+    }
+
+    private static func readTableWidth(
+        _ element: XMLElement?,
+        availableWidth: Double,
+        fallback: Double
+    ) -> Double {
+        guard let element,
+              let raw = element.lmTableAttribute("w").flatMap(Double.init) else {
+            return fallback > 0 ? fallback : availableWidth
+        }
+        switch element.lmTableAttribute("type") {
+        case "pct":
+            // OOXML stores table percentages in fiftieths of one percent.
+            return availableWidth * raw / 5_000
+        case "auto", "nil":
+            return fallback > 0 ? fallback : availableWidth
+        default:
+            return raw / 20
+        }
     }
 
     private static func readBorderMap(
@@ -442,6 +948,26 @@ enum OOXMLTableProjection {
             let table = NSTextTable()
             table.numberOfColumns = max(1, descriptor.columnWidthsPoints.count)
             table.collapsesBorders = true
+            table.layoutAlgorithm = descriptor.layoutMode == .fixed
+                ? .fixedLayoutAlgorithm
+                : .automaticLayoutAlgorithm
+            table.setContentWidth(descriptor.widthPoints, type: .absoluteValueType)
+            let freeWidth = max(0, descriptor.availableWidthPoints - descriptor.widthPoints)
+            let leadingMargin: Double
+            let trailingMargin: Double
+            switch descriptor.alignment {
+            case .left:
+                leadingMargin = descriptor.indentPoints
+                trailingMargin = 0
+            case .center:
+                leadingMargin = freeWidth / 2
+                trailingMargin = freeWidth / 2
+            case .right:
+                leadingMargin = freeWidth
+                trailingMargin = 0
+            }
+            table.setWidth(leadingMargin, type: .absoluteValueType, for: .margin, edge: .minX)
+            table.setWidth(trailingMargin, type: .absoluteValueType, for: .margin, edge: .maxX)
             for cell in descriptor.cells {
                 let block = NSTextTableBlock(
                     table: table,
@@ -451,6 +977,20 @@ enum OOXMLTableProjection {
                     columnSpan: cell.columnSpan
                 )
                 block.setContentWidth(cell.widthPoints, type: .absoluteValueType)
+                switch cell.verticalAlignment {
+                case .top: block.verticalAlignment = .topAlignment
+                case .center: block.verticalAlignment = .middleAlignment
+                case .bottom: block.verticalAlignment = .bottomAlignment
+                }
+                if let row = descriptor.rows.first(where: { $0.index == cell.row }),
+                   let height = row.heightPoints {
+                    switch row.heightRule {
+                    case .exact:
+                        block.setValue(height, type: .absoluteValueType, for: .height)
+                    case .atLeast, .automatic:
+                        block.setValue(height, type: .absoluteValueType, for: .minimumHeight)
+                    }
+                }
                 let edges: [NSRectEdge] = [.minX, .minY, .maxX, .maxY]
                 for (index, edge) in edges.enumerated() {
                     block.setWidth(
@@ -526,6 +1066,23 @@ private extension XMLElement {
 
     func lmAddTableAttribute(_ localName: String, value: String) {
         addAttribute(XMLNode.attribute(withName: "w:\(localName)", stringValue: value) as! XMLNode)
+    }
+
+    func lmSetTableAttribute(_ localName: String, value: String) {
+        if let attribute = attributes?.first(where: { $0.lmTableLocalName == localName }) {
+            attribute.stringValue = value
+        } else {
+            lmAddTableAttribute(localName, value: value)
+        }
+    }
+
+    func lmRemoveTableChildren(named names: Set<String>) {
+        children?.compactMap { $0 as? XMLElement }
+            .filter { element in
+                guard let localName = element.lmTableLocalName else { return false }
+                return names.contains(localName)
+            }
+            .forEach { $0.detach() }
     }
 
     var lmTableIntValue: Int? { lmTableAttribute("val").flatMap(Int.init) }

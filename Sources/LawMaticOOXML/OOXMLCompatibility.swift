@@ -64,6 +64,7 @@ public enum OOXMLPackageError: LocalizedError, Equatable {
     case unsupportedParagraphStructureChange
     case unsafeStructuralParagraphEdit
     case unsafeDrawingEdit
+    case unsupportedTableStructureEdit
 
     public var errorDescription: String? {
         switch self {
@@ -79,6 +80,8 @@ public enum OOXMLPackageError: LocalizedError, Equatable {
             return "Этот абзац содержит поле, ссылку, формулу или другой сложный объект. Его разделение или объединение заблокировано, чтобы не потерять содержимое."
         case .unsafeDrawingEdit:
             return "Изображение было удалено или перемещено как обычный символ. Используйте команды работы с изображениями, чтобы корректно изменить OOXML."
+        case .unsupportedTableStructureEdit:
+            return "Структуру этой таблицы пока нельзя изменить безопасно. Горизонтальные объединения поддерживаются, но вертикальные объединения и вложенные таблицы пока требуют Microsoft Word."
         }
     }
 
@@ -92,6 +95,8 @@ public enum OOXMLPackageError: LocalizedError, Equatable {
             return "Отмените добавление или удаление абзаца. Обычное редактирование текста остаётся доступным."
         case .unsafeDrawingEdit:
             return "Отмените изменение и выберите изображение мышью для удаления, замены или перемещения."
+        case .unsupportedTableStructureEdit:
+            return "Текст и форматирование ячеек можно редактировать. Для структурной операции сначала уберите вертикальное объединение или вложенную таблицу в Microsoft Word."
         case .missingMainDocument, .invalidPackage:
             return "Проверьте файл в Microsoft Word или восстановите его из резервной копии."
         }

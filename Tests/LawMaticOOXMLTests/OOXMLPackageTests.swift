@@ -656,12 +656,20 @@ struct OOXMLPackageTests {
         #expect(table.columnWidthsPoints == [50, 100])
         #expect(table.rowCount == 3)
         #expect(table.cells.count == 4)
+        #expect(table.layoutMode == .fixed)
+        #expect(table.alignment == .center)
+        #expect(abs(table.widthPoints - table.availableWidthPoints * 0.8) < 0.01)
+        #expect(table.rows.first?.heightPoints == 30)
+        #expect(table.rows.first?.heightRule == .exact)
+        #expect(table.rows.first?.preventsPageBreak == true)
+        #expect(table.rows.first?.repeatsAsHeader == true)
         let horizontal = try #require(table.cells.first { $0.row == 0 })
         #expect(horizontal.columnSpan == 2)
         #expect(horizontal.widthPoints == 150)
         #expect(horizontal.fillRGB == "D9EAF7")
         #expect(horizontal.borders.compactMap { $0 }.allSatisfy { $0.widthPoints == 0.5 })
         #expect(horizontal.marginsPoints == [5.4, 0, 5.4, 0])
+        #expect(horizontal.verticalAlignment == .center)
         let vertical = try #require(table.cells.first { $0.row == 1 && $0.column == 0 })
         #expect(vertical.rowSpan == 2)
         #expect(vertical.paragraphIndices == [2, 4])
@@ -672,8 +680,30 @@ struct OOXMLPackageTests {
             projection.attributedString.attribute(.paragraphStyle, at: 7, effectiveRange: nil)
                 as? NSParagraphStyle
         )
-        #expect(cellStyle.textBlocks.first is NSTextTableBlock)
+        let cellBlock = try #require(cellStyle.textBlocks.first as? NSTextTableBlock)
         #expect(projection.attributedString.attribute(.ooxmlTableID, at: 7, effectiveRange: nil) as? String == table.id)
+
+        // Selection overlays must use the table block bounds, not the glyph
+        // bounds: an exact-height row can be much taller than its text.
+        let storage = NSTextStorage(attributedString: projection.attributedString)
+        let layoutManager = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: 500, height: 1_000))
+        storage.addLayoutManager(layoutManager)
+        layoutManager.addTextContainer(container)
+        layoutManager.ensureLayout(for: container)
+        let glyphRange = layoutManager.glyphRange(
+            forCharacterRange: NSRange(location: 7, length: 2),
+            actualCharacterRange: nil
+        )
+        var effectiveRange = NSRange()
+        let cellBounds = layoutManager.boundsRect(
+            for: cellBlock,
+            at: glyphRange.location,
+            effectiveRange: &effectiveRange
+        )
+        let textBounds = layoutManager.boundingRect(forGlyphRange: glyphRange, in: container)
+        #expect(cellBounds.height >= 30)
+        #expect(cellBounds.height > textBounds.height)
 
         let edited = NSMutableAttributedString(attributedString: projection.attributedString)
         let b2Range = (edited.string as NSString).range(of: "B2")
@@ -730,6 +760,155 @@ struct OOXMLPackageTests {
         )
         let projection = try updated.editorProjection(from: imported)
         #expect(projection.attributedString.string.contains("Hello"))
+    }
+
+    @Test("Rectangular OOXML tables support safe row and column edits")
+    func editsNativeTableStructure() throws {
+        let original = try OOXMLPackage(data: fixtureDOCX(textRuns: ["Hello"]))
+        var data = try original.insertingTable(
+            rows: 2,
+            columns: 3,
+            atEditorUTF16Location: 5,
+            editorText: "Hello\n"
+        )
+        var package = try OOXMLPackage(data: data)
+        let initial = try #require(package.tableCatalog().tables.first)
+        let initialWidth = initial.columnWidthsPoints.reduce(0, +)
+
+        data = try package.resizingTableColumn(
+            tableID: initial.id,
+            boundaryAfterColumn: 0,
+            deltaPoints: 12
+        )
+        package = try OOXMLPackage(data: data)
+        let resized = try #require(package.tableCatalog().tables.first)
+        #expect(abs(resized.columnWidthsPoints[0] - initial.columnWidthsPoints[0] - 12) < 0.01)
+        #expect(abs(resized.columnWidthsPoints[1] - initial.columnWidthsPoints[1] + 12) < 0.01)
+        #expect(abs(resized.columnWidthsPoints.reduce(0, +) - initialWidth) < 0.01)
+
+        data = try package.editingTableStructure(
+            tableID: initial.id,
+            row: 0,
+            column: 1,
+            edit: .insertRowAfter
+        )
+        package = try OOXMLPackage(data: data)
+        var table = try #require(package.tableCatalog().tables.first)
+        #expect(table.rowCount == 3)
+        #expect(table.cells.count == 9)
+
+        data = try package.editingTableStructure(
+            tableID: table.id,
+            row: 1,
+            column: 1,
+            edit: .insertColumnBefore
+        )
+        package = try OOXMLPackage(data: data)
+        table = try #require(package.tableCatalog().tables.first)
+        #expect(table.columnWidthsPoints.count == 4)
+        #expect(table.cells.count == 12)
+        #expect(abs(table.columnWidthsPoints.reduce(0, +) - initialWidth) < 0.01)
+
+        data = try package.editingTableStructure(
+            tableID: table.id,
+            row: 1,
+            column: 1,
+            edit: .deleteRow
+        )
+        package = try OOXMLPackage(data: data)
+        table = try #require(package.tableCatalog().tables.first)
+        #expect(table.rowCount == 2)
+
+        data = try package.editingTableStructure(
+            tableID: table.id,
+            row: 0,
+            column: 1,
+            edit: .deleteColumn
+        )
+        package = try OOXMLPackage(data: data)
+        table = try #require(package.tableCatalog().tables.first)
+        #expect(table.columnWidthsPoints.count == 3)
+        #expect(table.cells.count == 6)
+        #expect(abs(table.columnWidthsPoints.reduce(0, +) - initialWidth) < 0.01)
+    }
+
+    @Test("Row and column edits preserve horizontal gridSpan merges")
+    func editsTableWithHorizontalMerge() throws {
+        let original = try OOXMLPackage(data: fixtureDOCX(textRuns: ["Hello"]))
+        var data = try original.insertingTable(
+            rows: 2,
+            columns: 3,
+            atEditorUTF16Location: 5,
+            editorText: "Hello\n"
+        )
+        var package = try OOXMLPackage(data: data)
+        let xml = try XMLDocument(
+            data: #require(package.parts[OOXMLPackage.mainDocumentPath]),
+            options: [.nodePreserveAll]
+        )
+        let rows = try xml.nodes(forXPath: "//*[local-name()='tbl']/*[local-name()='tr']")
+            .compactMap { $0 as? XMLElement }
+        let secondRowCells = try rows[1].nodes(forXPath: "./*[local-name()='tc']")
+            .compactMap { $0 as? XMLElement }
+        let properties = try #require(secondRowCells[1].children?.compactMap { $0 as? XMLElement }
+            .first { $0.localName == "tcPr" || $0.name?.hasSuffix(":tcPr") == true })
+        let span = XMLElement(name: "w:gridSpan")
+        span.addAttribute(XMLNode.attribute(withName: "w:val", stringValue: "2") as! XMLNode)
+        properties.addChild(span)
+        secondRowCells[2].detach()
+        data = try package.dataByUpdatingParts(updating: [
+            OOXMLPackage.mainDocumentPath: xml.xmlData(options: [.nodePreserveAll])
+        ])
+        package = try OOXMLPackage(data: data)
+        var table = try #require(package.tableCatalog().tables.first)
+        #expect(table.cells.first { $0.row == 1 && $0.column == 1 }?.columnSpan == 2)
+
+        data = try package.editingTableStructure(
+            tableID: table.id,
+            row: 1,
+            column: 1,
+            edit: .insertRowAfter
+        )
+        package = try OOXMLPackage(data: data)
+        table = try #require(package.tableCatalog().tables.first)
+        #expect(table.rowCount == 3)
+        #expect(table.cells.first { $0.row == 2 && $0.column == 1 }?.columnSpan == 2)
+
+        data = try package.editingTableStructure(
+            tableID: table.id,
+            row: 1,
+            column: 1,
+            edit: .insertColumnBefore
+        )
+        package = try OOXMLPackage(data: data)
+        table = try #require(package.tableCatalog().tables.first)
+        #expect(table.columnWidthsPoints.count == 4)
+        #expect(table.cells.first { $0.row == 1 && $0.column == 2 }?.columnSpan == 2)
+        #expect(table.cells.first { $0.row == 2 && $0.column == 2 }?.columnSpan == 2)
+
+        data = try package.editingTableStructure(
+            tableID: table.id,
+            row: 1,
+            column: 1,
+            edit: .deleteColumn
+        )
+        package = try OOXMLPackage(data: data)
+        table = try #require(package.tableCatalog().tables.first)
+        #expect(table.columnWidthsPoints.count == 3)
+        #expect(table.cells.first { $0.row == 1 && $0.column == 1 }?.columnSpan == 2)
+    }
+
+    @Test("Structural table edits reject vertical merges instead of guessing")
+    func rejectsUnsafeVerticalMergeStructureEdit() throws {
+        let package = try OOXMLPackage(data: fixtureDOCXWithTable())
+        #expect(throws: OOXMLPackageError.unsupportedTableStructureEdit) {
+            try package.editingTableStructure(
+                tableID: "table-0",
+                row: 0,
+                column: 0,
+                edit: .insertRowAfter
+            )
+        }
     }
 
     @Test("Inserting an image creates media, relationship, content type and inline DrawingML")
@@ -1016,9 +1195,9 @@ struct OOXMLPackageTests {
         <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
           <w:p><w:r><w:t>Before</w:t></w:r></w:p>
           <w:tbl>
-            <w:tblPr><w:tblStyle w:val="TableGrid"/></w:tblPr>
+            <w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="4000" w:type="pct"/><w:tblLayout w:type="fixed"/><w:jc w:val="center"/></w:tblPr>
             <w:tblGrid><w:gridCol w:w="1000"/><w:gridCol w:w="2000"/></w:tblGrid>
-            <w:tr><w:tc><w:tcPr><w:tcW w:w="3000"/><w:gridSpan w:val="2"/><w:shd w:fill="D9EAF7"/></w:tcPr><w:p><w:r><w:t>A</w:t></w:r><w:r><w:t xml:space="preserve"></w:t></w:r><w:r><w:t>1</w:t></w:r></w:p></w:tc></w:tr>
+            <w:tr><w:trPr><w:trHeight w:val="600" w:hRule="exact"/><w:cantSplit/><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:tcW w:w="3000"/><w:gridSpan w:val="2"/><w:shd w:fill="D9EAF7"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:r><w:t>A</w:t></w:r><w:r><w:t xml:space="preserve"></w:t></w:r><w:r><w:t>1</w:t></w:r></w:p></w:tc></w:tr>
             <w:tr><w:tc><w:tcPr><w:tcW w:w="1000"/><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>B1</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="2000"/></w:tcPr><w:p><w:r><w:t>B2</w:t></w:r></w:p></w:tc></w:tr>
             <w:tr><w:tc><w:tcPr><w:tcW w:w="1000"/><w:vMerge/></w:tcPr><w:p/></w:tc><w:tc><w:tcPr><w:tcW w:w="2000"/></w:tcPr><w:p><w:r><w:t>C2</w:t></w:r></w:p></w:tc></w:tr>
           </w:tbl>
