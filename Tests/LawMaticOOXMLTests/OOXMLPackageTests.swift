@@ -673,6 +673,9 @@ struct OOXMLPackageTests {
         let vertical = try #require(table.cells.first { $0.row == 1 && $0.column == 0 })
         #expect(vertical.rowSpan == 2)
         #expect(vertical.paragraphIndices == [2, 4])
+        #expect(vertical.segments.count == 2)
+        #expect(vertical.segments.map(\.row) == [1, 2])
+        #expect(vertical.segments.map(\.paragraphIndices) == [[2], [4]])
 
         let text = "Before\nA1\nB1\nB2\n\nC2\nAfter\n"
         let projection = try package.editorProjection(from: NSAttributedString(string: text))
@@ -682,6 +685,26 @@ struct OOXMLPackageTests {
         )
         let cellBlock = try #require(cellStyle.textBlocks.first as? NSTextTableBlock)
         #expect(projection.attributedString.attribute(.ooxmlTableID, at: 7, effectiveRange: nil) as? String == table.id)
+
+        let verticalTopStyle = try #require(
+            projection.attributedString.attribute(.paragraphStyle, at: 10, effectiveRange: nil)
+                as? NSParagraphStyle
+        )
+        let verticalContinuationStyle = try #require(
+            projection.attributedString.attribute(.paragraphStyle, at: 16, effectiveRange: nil)
+                as? NSParagraphStyle
+        )
+        let verticalTopBlock = try #require(
+            verticalTopStyle.textBlocks.first as? NSTextTableBlock
+        )
+        let verticalContinuationBlock = try #require(
+            verticalContinuationStyle.textBlocks.first as? NSTextTableBlock
+        )
+        #expect(verticalTopBlock !== verticalContinuationBlock)
+        #expect(verticalTopBlock.startingRow == 1)
+        #expect(verticalContinuationBlock.startingRow == 2)
+        #expect(verticalTopBlock.rowSpan == 1)
+        #expect(verticalContinuationBlock.rowSpan == 1)
 
         // Selection overlays must use the table block bounds, not the glyph
         // bounds: an exact-height row can be much taller than its text.
@@ -909,6 +932,85 @@ struct OOXMLPackageTests {
                 edit: .insertRowAfter
             )
         }
+    }
+
+    @Test("Rectangular cells merge and split through native gridSpan and vMerge")
+    func mergesAndSplitsTableCells() throws {
+        let original = try OOXMLPackage(data: fixtureDOCX(textRuns: ["Hello"]))
+        var data = try original.insertingTable(
+            rows: 2,
+            columns: 3,
+            atEditorUTF16Location: 5,
+            editorText: "Hello\n"
+        )
+        var package = try OOXMLPackage(data: data)
+        let sourceXML = try XMLDocument(
+            data: #require(package.parts[OOXMLPackage.mainDocumentPath]),
+            options: [.nodePreserveAll]
+        )
+        let cells = try sourceXML.nodes(forXPath: "//*[local-name()='tbl']/*[local-name()='tr']/*[local-name()='tc']")
+            .compactMap { $0 as? XMLElement }
+        for (index, cell) in cells.enumerated() {
+            let paragraph = try #require(try cell.nodes(forXPath: "./*[local-name()='p']").first as? XMLElement)
+            let run = XMLElement(name: "w:r")
+            let text = XMLElement(name: "w:t", stringValue: "C\(index)")
+            run.addChild(text)
+            paragraph.addChild(run)
+        }
+        data = try package.dataByUpdatingParts(updating: [
+            OOXMLPackage.mainDocumentPath: sourceXML.xmlData(options: [.nodePreserveAll])
+        ])
+        package = try OOXMLPackage(data: data)
+
+        data = try package.mergingTableCells(
+            tableID: "table-0",
+            topRow: 0,
+            leftColumn: 0,
+            bottomRow: 1,
+            rightColumn: 1
+        )
+        package = try OOXMLPackage(data: data)
+        var table = try #require(package.tableCatalog().tables.first)
+        let merged = try #require(table.cells.first { $0.row == 0 && $0.column == 0 })
+        #expect(merged.columnSpan == 2)
+        #expect(merged.rowSpan == 2)
+        #expect(merged.segments.count == 2)
+        #expect(merged.segments.map(\.row) == [0, 1])
+        #expect(table.cells.count == 3)
+        var xmlText = String(
+            decoding: try #require(package.parts[OOXMLPackage.mainDocumentPath]),
+            as: UTF8.self
+        )
+        #expect(xmlText.contains("<w:gridSpan"))
+        #expect(xmlText.contains("<w:vMerge"))
+        #expect(xmlText.contains("C0"))
+        #expect(xmlText.contains("C1"))
+        #expect(xmlText.contains("C3"))
+        #expect(xmlText.contains("C4"))
+        let importedMerged = try NSAttributedString(
+            data: data,
+            options: [.documentType: NSAttributedString.DocumentType.officeOpenXML],
+            documentAttributes: nil
+        )
+        let mergedProjection = try package.editorProjection(from: importedMerged)
+        #expect(mergedProjection.attributedString.string.contains("C0"))
+        #expect(mergedProjection.attributedString.string.contains("C4"))
+
+        data = try package.splittingTableCell(tableID: "table-0", row: 0, column: 0)
+        package = try OOXMLPackage(data: data)
+        table = try #require(package.tableCatalog().tables.first)
+        #expect(table.cells.count == 6)
+        #expect(table.cells.allSatisfy { $0.columnSpan == 1 && $0.rowSpan == 1 })
+        xmlText = String(
+            decoding: try #require(package.parts[OOXMLPackage.mainDocumentPath]),
+            as: UTF8.self
+        )
+        #expect(!xmlText.contains("<w:gridSpan"))
+        #expect(!xmlText.contains("<w:vMerge"))
+        #expect(xmlText.contains("C0"))
+        #expect(xmlText.contains("C1"))
+        #expect(xmlText.contains("C3"))
+        #expect(xmlText.contains("C4"))
     }
 
     @Test("Inserting an image creates media, relationship, content type and inline DrawingML")

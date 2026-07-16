@@ -66,6 +66,31 @@ public struct OOXMLTableRow: Equatable, Sendable, Identifiable {
     }
 }
 
+public struct OOXMLTableCellSegment: Equatable, Sendable {
+    public let row: Int
+    public let paragraphIndices: [Int]
+    public let widthPoints: Double
+    public let fillRGB: String?
+    public let marginsPoints: [Double]
+    public let borders: [OOXMLTableBorder?]
+
+    public init(
+        row: Int,
+        paragraphIndices: [Int],
+        widthPoints: Double,
+        fillRGB: String?,
+        marginsPoints: [Double],
+        borders: [OOXMLTableBorder?]
+    ) {
+        self.row = row
+        self.paragraphIndices = paragraphIndices
+        self.widthPoints = widthPoints
+        self.fillRGB = fillRGB
+        self.marginsPoints = marginsPoints
+        self.borders = borders
+    }
+}
+
 public struct OOXMLTableCell: Equatable, Sendable, Identifiable {
     public let id: String
     public let row: Int
@@ -78,6 +103,7 @@ public struct OOXMLTableCell: Equatable, Sendable, Identifiable {
     public let marginsPoints: [Double]
     public let borders: [OOXMLTableBorder?]
     public let verticalAlignment: OOXMLTableCellVerticalAlignment
+    public let segments: [OOXMLTableCellSegment]
 
     public init(
         id: String,
@@ -90,7 +116,8 @@ public struct OOXMLTableCell: Equatable, Sendable, Identifiable {
         fillRGB: String?,
         marginsPoints: [Double],
         borders: [OOXMLTableBorder?],
-        verticalAlignment: OOXMLTableCellVerticalAlignment = .top
+        verticalAlignment: OOXMLTableCellVerticalAlignment = .top,
+        segments: [OOXMLTableCellSegment]? = nil
     ) {
         self.id = id
         self.row = row
@@ -103,6 +130,14 @@ public struct OOXMLTableCell: Equatable, Sendable, Identifiable {
         self.marginsPoints = marginsPoints
         self.borders = borders
         self.verticalAlignment = verticalAlignment
+        self.segments = segments ?? [OOXMLTableCellSegment(
+            row: row,
+            paragraphIndices: paragraphIndices,
+            widthPoints: widthPoints,
+            fillRGB: fillRGB,
+            marginsPoints: marginsPoints,
+            borders: borders
+        )]
     }
 }
 
@@ -237,6 +272,7 @@ extension OOXMLPackage {
                 let margins: [Double]
                 let borders: [OOXMLTableBorder?]
                 let verticalAlignment: OOXMLTableCellVerticalAlignment
+                var segments: [OOXMLTableCellSegment]
 
                 init(row: Int, column: Int, columnSpan: Int, paragraphs: [Int], width: Double, fill: String?, margins: [Double], borders: [OOXMLTableBorder?], verticalAlignment: OOXMLTableCellVerticalAlignment) {
                     self.row = row
@@ -248,6 +284,14 @@ extension OOXMLPackage {
                     self.margins = margins
                     self.borders = borders
                     self.verticalAlignment = verticalAlignment
+                    self.segments = [OOXMLTableCellSegment(
+                        row: row,
+                        paragraphIndices: paragraphs,
+                        widthPoints: width,
+                        fillRGB: fill,
+                        marginsPoints: margins,
+                        borders: borders
+                    )]
                 }
             }
 
@@ -292,6 +336,14 @@ extension OOXMLPackage {
                        let existing = activeVertical[column] {
                         existing.rowSpan += 1
                         existing.paragraphs += paragraphs
+                        existing.segments.append(OOXMLTableCellSegment(
+                            row: rowIndex,
+                            paragraphIndices: paragraphs,
+                            widthPoints: width,
+                            fillRGB: fill,
+                            marginsPoints: margins,
+                            borders: borders
+                        ))
                     } else {
                         let cell = MutableCell(
                             row: rowIndex,
@@ -358,7 +410,8 @@ extension OOXMLPackage {
                         fillRGB: cell.fill,
                         marginsPoints: cell.margins,
                         borders: cell.borders,
-                        verticalAlignment: cell.verticalAlignment
+                        verticalAlignment: cell.verticalAlignment,
+                        segments: cell.segments
                     )
                 },
                 widthPoints: tableWidth,
@@ -742,6 +795,303 @@ extension OOXMLPackage {
         return try Self.createArchive(parts: updatedParts)
     }
 
+    /// Merges a rectangular grid region. Horizontal coverage is represented by
+    /// `w:gridSpan`; multi-row coverage uses a restart/continue `w:vMerge`
+    /// chain. All cell content is retained in row-major order in the top-left
+    /// cell instead of being discarded with the redundant physical cells.
+    public func mergingTableCells(
+        tableID: String,
+        topRow: Int,
+        leftColumn: Int,
+        bottomRow: Int,
+        rightColumn: Int
+    ) throws -> Data {
+        guard let data = parts[Self.mainDocumentPath],
+              let tableIndex = Int(tableID.split(separator: "-").last ?? ""),
+              topRow >= 0, leftColumn >= 0,
+              bottomRow >= topRow, rightColumn >= leftColumn,
+              bottomRow > topRow || rightColumn > leftColumn else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+        let document = try XMLDocument(data: data, options: [.nodePreserveAll])
+        let tables = try document.nodes(
+            forXPath: "//*[local-name()='body']//*[local-name()='tbl' and not(ancestor::*[local-name()='tbl'])]"
+        ).compactMap { $0 as? XMLElement }
+        guard tables.indices.contains(tableIndex),
+              let grid = tables[tableIndex].lmTableChild("tblGrid") else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+        let table = tables[tableIndex]
+        let gridColumns = grid.children?.compactMap { $0 as? XMLElement }
+            .filter { $0.lmTableLocalName == "gridCol" } ?? []
+        let rows = table.children?.compactMap { $0 as? XMLElement }
+            .filter { $0.lmTableLocalName == "tr" } ?? []
+        guard rows.indices.contains(topRow), rows.indices.contains(bottomRow),
+              gridColumns.indices.contains(leftColumn), gridColumns.indices.contains(rightColumn) else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+
+        func cells(in row: XMLElement) -> [XMLElement] {
+            row.children?.compactMap { $0 as? XMLElement }
+                .filter { $0.lmTableLocalName == "tc" } ?? []
+        }
+        func span(of cell: XMLElement) -> Int {
+            max(1, cell.lmTableChild("tcPr")?.lmTableChild("gridSpan")?.lmTableIntValue ?? 1)
+        }
+        func ranges(in row: XMLElement) -> [(cell: XMLElement, range: Range<Int>)] {
+            var start = 0
+            return cells(in: row).map { cell in
+                let end = start + span(of: cell)
+                defer { start = end }
+                return (cell, start..<end)
+            }
+        }
+        func properties(of cell: XMLElement) -> XMLElement {
+            if let existing = cell.lmTableChild("tcPr") { return existing }
+            let value = XMLElement(name: "w:tcPr")
+            cell.insertChild(value, at: 0)
+            return value
+        }
+        func setSpan(_ value: Int, on cell: XMLElement) {
+            let properties = properties(of: cell)
+            if value <= 1 {
+                properties.lmRemoveTableChildren(named: ["gridSpan"])
+            } else if let existing = properties.lmTableChild("gridSpan") {
+                existing.lmSetTableAttribute("val", value: String(value))
+            } else {
+                let element = XMLElement(name: "w:gridSpan")
+                element.lmAddTableAttribute("val", value: String(value))
+                properties.addChild(element)
+            }
+        }
+        func setVerticalMerge(_ value: String?, on cell: XMLElement) {
+            let properties = properties(of: cell)
+            properties.lmRemoveTableChildren(named: ["vMerge"])
+            guard let value else { return }
+            let element = XMLElement(name: "w:vMerge")
+            if value == "restart" { element.lmAddTableAttribute("val", value: value) }
+            properties.addChild(element)
+        }
+        func setWidth(_ twips: Int, on cell: XMLElement) {
+            Self.setPreferredCellWidth(cell, twips: twips)
+        }
+        func hasNestedTable(_ cell: XMLElement) -> Bool {
+            (try? cell.nodes(forXPath: ".//*[local-name()='tbl']").isEmpty) == false
+        }
+        func contentChildren(of cell: XMLElement) -> [XMLNode] {
+            cell.children?.filter {
+                ($0 as? XMLElement)?.lmTableLocalName != "tcPr"
+            } ?? []
+        }
+        func clearContent(of cell: XMLElement) {
+            contentChildren(of: cell).forEach { $0.detach() }
+            cell.addChild(XMLElement(name: "w:p"))
+        }
+
+        let selectedColumns = leftColumn..<(rightColumn + 1)
+        var selectedRows: [[(cell: XMLElement, range: Range<Int>)]] = []
+        for rowIndex in topRow...bottomRow {
+            let rowRanges = ranges(in: rows[rowIndex])
+            guard rowRanges.reduce(0, { $0 + $1.range.count }) == gridColumns.count else {
+                throw OOXMLPackageError.unsupportedTableStructureEdit
+            }
+            let selected = rowRanges.filter { $0.range.overlaps(selectedColumns) }
+            guard !selected.isEmpty,
+                  selected.first?.range.lowerBound == leftColumn,
+                  selected.last?.range.upperBound == rightColumn + 1,
+                  selected.allSatisfy({ item in
+                      selectedColumns.contains(item.range.lowerBound)
+                          && selectedColumns.contains(item.range.upperBound - 1)
+                          && item.cell.lmTableChild("tcPr")?.lmTableChild("vMerge") == nil
+                          && !hasNestedTable(item.cell)
+                  }) else {
+                throw OOXMLPackageError.unsupportedTableStructureEdit
+            }
+            selectedRows.append(selected)
+        }
+        guard let master = selectedRows.first?.first?.cell else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+
+        // Preserve every paragraph/drawing in deterministic reading order.
+        for rowItems in selectedRows {
+            for item in rowItems where item.cell !== master {
+                for child in contentChildren(of: item.cell) {
+                    child.detach()
+                    master.addChild(child)
+                }
+            }
+        }
+
+        let mergedWidth = gridColumns[leftColumn...rightColumn].reduce(0) { partial, column in
+            partial + max(1, Int(column.lmTableAttribute("w") ?? "") ?? 1_440)
+        }
+        let mergedSpan = rightColumn - leftColumn + 1
+        for (offset, rowItems) in selectedRows.enumerated() {
+            guard let leading = rowItems.first?.cell else {
+                throw OOXMLPackageError.unsupportedTableStructureEdit
+            }
+            rowItems.dropFirst().forEach { $0.cell.detach() }
+            setSpan(mergedSpan, on: leading)
+            setWidth(mergedWidth, on: leading)
+            if selectedRows.count > 1 {
+                setVerticalMerge(offset == 0 ? "restart" : "continue", on: leading)
+            } else {
+                setVerticalMerge(nil, on: leading)
+            }
+            if offset > 0 { clearContent(of: leading) }
+        }
+
+        var updatedParts = parts
+        updatedParts[Self.mainDocumentPath] = document.xmlData(options: [.nodePreserveAll])
+        return try Self.createArchive(parts: updatedParts)
+    }
+
+    /// Splits the complete merge containing the specified grid coordinate.
+    /// Content remains in the top-left restored cell; all other physical cells
+    /// are recreated from the original cell properties with empty paragraphs.
+    public func splittingTableCell(
+        tableID: String,
+        row: Int,
+        column: Int
+    ) throws -> Data {
+        guard let data = parts[Self.mainDocumentPath],
+              let tableIndex = Int(tableID.split(separator: "-").last ?? ""),
+              row >= 0, column >= 0 else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+        let document = try XMLDocument(data: data, options: [.nodePreserveAll])
+        let tables = try document.nodes(
+            forXPath: "//*[local-name()='body']//*[local-name()='tbl' and not(ancestor::*[local-name()='tbl'])]"
+        ).compactMap { $0 as? XMLElement }
+        guard tables.indices.contains(tableIndex),
+              let grid = tables[tableIndex].lmTableChild("tblGrid") else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+        let table = tables[tableIndex]
+        let gridColumns = grid.children?.compactMap { $0 as? XMLElement }
+            .filter { $0.lmTableLocalName == "gridCol" } ?? []
+        let rows = table.children?.compactMap { $0 as? XMLElement }
+            .filter { $0.lmTableLocalName == "tr" } ?? []
+        guard rows.indices.contains(row), gridColumns.indices.contains(column) else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+
+        func cells(in row: XMLElement) -> [XMLElement] {
+            row.children?.compactMap { $0 as? XMLElement }
+                .filter { $0.lmTableLocalName == "tc" } ?? []
+        }
+        func span(of cell: XMLElement) -> Int {
+            max(1, cell.lmTableChild("tcPr")?.lmTableChild("gridSpan")?.lmTableIntValue ?? 1)
+        }
+        func ranges(in row: XMLElement) -> [(cell: XMLElement, range: Range<Int>)] {
+            var start = 0
+            return cells(in: row).map { cell in
+                let end = start + span(of: cell)
+                defer { start = end }
+                return (cell, start..<end)
+            }
+        }
+        func mergeValue(of cell: XMLElement) -> String? {
+            guard let merge = cell.lmTableChild("tcPr")?.lmTableChild("vMerge") else { return nil }
+            return merge.lmTableAttribute("val") == "restart" ? "restart" : "continue"
+        }
+        func hasNestedTable(_ cell: XMLElement) -> Bool {
+            (try? cell.nodes(forXPath: ".//*[local-name()='tbl']").isEmpty) == false
+        }
+        func contentChildren(of cell: XMLElement) -> [XMLNode] {
+            cell.children?.filter { ($0 as? XMLElement)?.lmTableLocalName != "tcPr" } ?? []
+        }
+        func clearContent(of cell: XMLElement) {
+            contentChildren(of: cell).forEach { $0.detach() }
+            cell.addChild(XMLElement(name: "w:p"))
+        }
+        func restoredCell(copying template: XMLElement, column: Int) -> XMLElement {
+            let cell = XMLElement(name: "w:tc")
+            if let properties = template.lmTableChild("tcPr")?.copy() as? XMLElement {
+                properties.lmRemoveTableChildren(named: ["gridSpan", "vMerge"])
+                cell.addChild(properties)
+            }
+            Self.setPreferredCellWidth(
+                cell,
+                twips: max(1, Int(gridColumns[column].lmTableAttribute("w") ?? "") ?? 1_440)
+            )
+            cell.addChild(XMLElement(name: "w:p"))
+            return cell
+        }
+
+        guard let topItem = ranges(in: rows[row]).first(where: { $0.range.contains(column) }),
+              topItem.range.lowerBound == column,
+              mergeValue(of: topItem.cell) != "continue",
+              !hasNestedTable(topItem.cell) else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+        let horizontalSpan = topItem.range.count
+        let verticalMerge = mergeValue(of: topItem.cell) == "restart"
+        guard horizontalSpan > 1 || verticalMerge else {
+            throw OOXMLPackageError.unsupportedTableStructureEdit
+        }
+
+        var rowItems: [(rowIndex: Int, cell: XMLElement)] = [(row, topItem.cell)]
+        if verticalMerge {
+            var nextRow = row + 1
+            while rows.indices.contains(nextRow),
+                  let item = ranges(in: rows[nextRow]).first(where: {
+                      $0.range.lowerBound == column && $0.range.upperBound == column + horizontalSpan
+                  }), mergeValue(of: item.cell) == "continue" {
+                guard !hasNestedTable(item.cell) else {
+                    throw OOXMLPackageError.unsupportedTableStructureEdit
+                }
+                rowItems.append((nextRow, item.cell))
+                nextRow += 1
+            }
+            guard rowItems.count > 1 else {
+                throw OOXMLPackageError.unsupportedTableStructureEdit
+            }
+        }
+
+        // Preserve non-empty content found in non-canonical continuation cells.
+        let master = topItem.cell
+        for item in rowItems.dropFirst() {
+            for child in contentChildren(of: item.cell) {
+                child.detach()
+                master.addChild(child)
+            }
+        }
+
+        for (offset, item) in rowItems.enumerated() {
+            let source = item.cell
+            guard let sourceIndex = rows[item.rowIndex].children?.firstIndex(where: { $0 === source }) else {
+                throw OOXMLPackageError.unsupportedTableStructureEdit
+            }
+            let properties: XMLElement
+            if let existing = source.lmTableChild("tcPr") {
+                properties = existing
+            } else {
+                properties = XMLElement(name: "w:tcPr")
+                source.insertChild(properties, at: 0)
+            }
+            properties.lmRemoveTableChildren(named: ["gridSpan", "vMerge"])
+            Self.setPreferredCellWidth(
+                source,
+                twips: max(1, Int(gridColumns[column].lmTableAttribute("w") ?? "") ?? 1_440)
+            )
+            if offset > 0 { clearContent(of: source) }
+            if horizontalSpan > 1 {
+                for extra in 1..<horizontalSpan {
+                    rows[item.rowIndex].insertChild(
+                        restoredCell(copying: source, column: column + extra),
+                        at: sourceIndex + extra
+                    )
+                }
+            }
+        }
+
+        var updatedParts = parts
+        updatedParts[Self.mainDocumentPath] = document.xmlData(options: [.nodePreserveAll])
+        return try Self.createArchive(parts: updatedParts)
+    }
+
     private static func makeTable(rows: Int, columns: Int, totalWidthTwips: Int) -> XMLElement {
         let table = XMLElement(name: "w:tbl")
         let properties = XMLElement(name: "w:tblPr")
@@ -969,37 +1319,54 @@ enum OOXMLTableProjection {
             table.setWidth(leadingMargin, type: .absoluteValueType, for: .margin, edge: .minX)
             table.setWidth(trailingMargin, type: .absoluteValueType, for: .margin, edge: .maxX)
             for cell in descriptor.cells {
-                let block = NSTextTableBlock(
-                    table: table,
-                    startingRow: cell.row,
-                    rowSpan: cell.rowSpan,
-                    startingColumn: cell.column,
-                    columnSpan: cell.columnSpan
-                )
-                block.setContentWidth(cell.widthPoints, type: .absoluteValueType)
-                switch cell.verticalAlignment {
-                case .top: block.verticalAlignment = .topAlignment
-                case .center: block.verticalAlignment = .middleAlignment
-                case .bottom: block.verticalAlignment = .bottomAlignment
-                }
-                if let row = descriptor.rows.first(where: { $0.index == cell.row }),
-                   let height = row.heightPoints {
-                    switch row.heightRule {
-                    case .exact:
-                        block.setValue(height, type: .absoluteValueType, for: .height)
-                    case .atLeast, .automatic:
-                        block.setValue(height, type: .absoluteValueType, for: .minimumHeight)
-                    }
-                }
-                let edges: [NSRectEdge] = [.minX, .minY, .maxX, .maxY]
-                for (index, edge) in edges.enumerated() {
-                    block.setWidth(
-                        cell.marginsPoints[index],
-                        type: .absoluteValueType,
-                        for: .padding,
-                        edge: edge
+                // TextKit cannot safely attach one row-spanning block to every
+                // paragraph of a vertical OOXML merge: continuation paragraphs
+                // then create overlapping table geometry. Project every physical
+                // `w:tc` as its own one-row block and hide the internal borders.
+                // All segments retain the same logical cell ID, so selection and
+                // editing still treat the OOXML merge as one cell.
+                for (segmentIndex, segment) in cell.segments.enumerated() {
+                    let block = NSTextTableBlock(
+                        table: table,
+                        startingRow: segment.row,
+                        rowSpan: 1,
+                        startingColumn: cell.column,
+                        columnSpan: cell.columnSpan
                     )
-                    if let border = cell.borders[index] {
+                    block.setContentWidth(segment.widthPoints, type: .absoluteValueType)
+                    switch cell.verticalAlignment {
+                    case .top: block.verticalAlignment = .topAlignment
+                    case .center: block.verticalAlignment = .middleAlignment
+                    case .bottom: block.verticalAlignment = .bottomAlignment
+                    }
+                    if let row = descriptor.rows.first(where: { $0.index == segment.row }),
+                       let height = row.heightPoints {
+                        switch row.heightRule {
+                        case .exact:
+                            block.setValue(height, type: .absoluteValueType, for: .height)
+                        case .atLeast, .automatic:
+                            block.setValue(height, type: .absoluteValueType, for: .minimumHeight)
+                        }
+                    }
+                    let edges: [NSRectEdge] = [.minX, .minY, .maxX, .maxY]
+                    for (index, edge) in edges.enumerated() {
+                        let padding = segment.marginsPoints.indices.contains(index)
+                            ? segment.marginsPoints[index]
+                            : 0
+                        block.setWidth(
+                            padding,
+                            type: .absoluteValueType,
+                            for: .padding,
+                            edge: edge
+                        )
+                        let isOuterMergeEdge = cell.segments.count == 1
+                            || index == 0
+                            || index == 2
+                            || (index == 1 && segmentIndex == 0)
+                            || (index == 3 && segmentIndex == cell.segments.count - 1)
+                        guard isOuterMergeEdge,
+                              segment.borders.indices.contains(index),
+                              let border = segment.borders[index] else { continue }
                         block.setBorderColor(color(border.colorRGB) ?? .black, for: edge)
                         block.setWidth(
                             max(0.25, border.widthPoints),
@@ -1008,19 +1375,25 @@ enum OOXMLTableProjection {
                             edge: edge
                         )
                     }
-                }
-                if let fill = color(cell.fillRGB) { block.backgroundColor = fill }
-                for paragraphIndex in cell.paragraphIndices where ranges.indices.contains(paragraphIndex) {
-                    let range = ranges[paragraphIndex]
-                    guard range.length > 0 else { continue }
-                    let existing = value.attribute(.paragraphStyle, at: range.location, effectiveRange: nil)
-                        as? NSParagraphStyle
-                    let style = (existing?.mutableCopy() as? NSMutableParagraphStyle)
-                        ?? NSMutableParagraphStyle()
-                    style.textBlocks = [block]
-                    value.addAttribute(.paragraphStyle, value: style, range: range)
-                    value.addAttribute(.ooxmlTableID, value: descriptor.id, range: range)
-                    value.addAttribute(.ooxmlTableCellID, value: cell.id, range: range)
+                    if let fill = color(segment.fillRGB ?? cell.fillRGB) {
+                        block.backgroundColor = fill
+                    }
+                    for paragraphIndex in segment.paragraphIndices
+                    where ranges.indices.contains(paragraphIndex) {
+                        let range = ranges[paragraphIndex]
+                        guard range.length > 0 else { continue }
+                        let existing = value.attribute(
+                            .paragraphStyle,
+                            at: range.location,
+                            effectiveRange: nil
+                        ) as? NSParagraphStyle
+                        let style = (existing?.mutableCopy() as? NSMutableParagraphStyle)
+                            ?? NSMutableParagraphStyle()
+                        style.textBlocks = [block]
+                        value.addAttribute(.paragraphStyle, value: style, range: range)
+                        value.addAttribute(.ooxmlTableID, value: descriptor.id, range: range)
+                        value.addAttribute(.ooxmlTableCellID, value: cell.id, range: range)
+                    }
                 }
             }
         }
