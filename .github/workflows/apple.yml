@@ -18,21 +18,15 @@ jobs:
       - uses: actions/checkout@v6
       - run: swift test
 
-  macos:
-    name: macOS tests
+  apple:
+    name: macOS and iOS tests
     runs-on: macos-26-intel
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
-      - run: swift test
-
-  ios:
-    name: iOS Simulator tests
-    runs-on: macos-15
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v6
-      - name: Test the Swift package
+      - name: Test on macOS
+        run: swift test
+      - name: Test on iOS Simulator
         run: |
           simulator=$(xcrun simctl list devices available --json | python3 -c '
           import json, sys
