@@ -9,9 +9,18 @@ permissions:
   contents: read
 
 jobs:
+  portable:
+    name: Portable document tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container: swift:6.2-noble
+    steps:
+      - uses: actions/checkout@v6
+      - run: swift test
+
   macos:
     name: macOS tests
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
@@ -19,7 +28,7 @@ jobs:
 
   ios:
     name: iOS Simulator tests
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
