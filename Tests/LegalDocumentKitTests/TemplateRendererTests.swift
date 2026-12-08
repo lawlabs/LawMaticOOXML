@@ -1,42 +1,30 @@
 import Foundation
 import Testing
-import ZIPFoundation
+import LawMaticOOXMLCore
 @testable import LegalDocumentKit
 
-/// Текст готового документа: всё, что попало в `w:t`, склеенное по абзацам.
-///
-/// Обход поддерева руками, а не относительным XPath: в Foundation он убегает за пределы
-/// контекстного узла, когда абзац лежит в ячейке таблицы, и подмешивает соседние ячейки.
-private func joinedText(of element: XMLElement) -> String {
-    var out = ""
-    for child in element.children ?? [] {
-        guard let child = child as? XMLElement else { continue }
-        if child.localName == "t" { out += child.stringValue ?? "" } else { out += joinedText(of: child) }
+private func body(_ data: Data) throws -> TemplateXMLElement {
+    let archive = try DOCXArchive(data: data)
+    let xml = try #require(archive.parts[DOCXArchive.mainDocumentPath])
+    return try #require(TemplateXMLDocument(data: xml).root)
+}
+
+private func descendants(of element: TemplateXMLElement, named name: String) -> [TemplateXMLElement] {
+    element.children.compactMap(\.element).flatMap {
+        ($0.wordName == name ? [$0] : []) + descendants(of: $0, named: name)
     }
-    return out
 }
 
 private func documentText(_ data: Data) throws -> String {
-    let archive = try Archive(data: data, accessMode: .read, pathEncoding: nil)
-    guard let entry = archive["word/document.xml"] else { return "" }
-    var xml = Data()
-    _ = try archive.extract(entry) { xml.append($0) }
-    let document = try XMLDocument(data: xml, options: [.nodePreserveAll])
-    let paragraphs = try document.nodes(forXPath: "//*[local-name()='p']")
-    return paragraphs.compactMap { ($0 as? XMLElement).map(joinedText(of:)) }.joined(separator: "\n")
+    descendants(of: try body(data), named: "p").map { TextSlots(paragraph: $0).joined }.joined(separator: "\n")
 }
 
 private func countTables(_ data: Data) throws -> Int {
-    let archive = try Archive(data: data, accessMode: .read, pathEncoding: nil)
-    guard let entry = archive["word/document.xml"] else { return 0 }
-    var xml = Data()
-    _ = try archive.extract(entry) { xml.append($0) }
-    let document = try XMLDocument(data: xml, options: [.nodePreserveAll])
-    return (try document.nodes(forXPath: "//*[local-name()='tbl']")).count
+    descendants(of: try body(data), named: "tbl").count
 }
 
 private func template(_ name: String) throws -> Data {
-    let url = try #require(Bundle.module.url(forResource: "Templates/\(name)", withExtension: "docx"))
+    let url = try #require(Bundle.module.url(forResource: name, withExtension: "docx", subdirectory: "Templates"))
     return try Data(contentsOf: url)
 }
 
@@ -146,8 +134,8 @@ struct TemplateRendererTests {
         let original = try template("Реестр-принявших-участие")
         let result = try TemplateRenderer().render(templateData: original, source: source)
 
-        let before = try Archive(data: original, accessMode: .read, pathEncoding: nil).map(\.path).sorted()
-        let after = try Archive(data: result.data, accessMode: .read, pathEncoding: nil).map(\.path).sorted()
+        let before = try DOCXArchive(data: original).parts.keys.sorted()
+        let after = try DOCXArchive(data: result.data).parts.keys.sorted()
         #expect(before == after)
     }
 }

@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-import LawMaticOOXML
+import LawMaticOOXMLCore
 @testable import LegalDocumentKit
 
 /// Прогон по всей библиотеке рабочих шаблонов. Папка задаётся переменной окружения,
@@ -31,7 +31,7 @@ struct CorpusTests {
         for url in templates {
             do {
                 let result = try TemplateRenderer().render(templateData: try Data(contentsOf: url), source: source)
-                _ = try OOXMLPackage(data: result.data)
+                _ = try DOCXArchive(data: result.data)
                 if !result.report.problems.isEmpty {
                     problematic.insert(url.lastPathComponent)
                     if !knownIncomplete.contains(url.lastPathComponent) {

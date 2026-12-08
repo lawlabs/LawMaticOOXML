@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import Foundation
 
@@ -246,3 +247,4 @@ public struct OOXMLEditorSnapshot: Equatable, @unchecked Sendable {
         return mutable
     }
 }
+#endif

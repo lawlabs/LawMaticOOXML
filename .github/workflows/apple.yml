@@ -1,0 +1,36 @@
+name: Apple platforms
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS tests
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - run: swift test
+
+  ios:
+    name: iOS Simulator tests
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - name: Test the Swift package
+        run: |
+          simulator=$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          print(next(device["udid"]
+              for runtime in sorted(devices, reverse=True) if ".iOS-" in runtime
+              for device in devices[runtime] if device["name"].startswith("iPhone")))
+          ')
+          xcodebuild test -scheme LawMaticOOXML-Package \
+            -destination "id=$simulator" -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO

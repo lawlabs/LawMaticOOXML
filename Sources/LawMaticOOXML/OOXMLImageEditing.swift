@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 public extension OOXMLPackage {
@@ -479,3 +480,4 @@ private extension XMLElement {
         }
     }
 }
+#endif

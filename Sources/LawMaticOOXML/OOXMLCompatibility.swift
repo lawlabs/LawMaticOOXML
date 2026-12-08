@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 public struct OOXMLCompatibilityIssue: Identifiable, Equatable, Sendable {
@@ -102,3 +103,4 @@ public enum OOXMLPackageError: LocalizedError, Equatable {
         }
     }
 }
+#endif

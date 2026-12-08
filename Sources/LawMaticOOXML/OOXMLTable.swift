@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import Foundation
 
@@ -1463,3 +1464,4 @@ private extension XMLElement {
         lmTableAttribute(localName).flatMap(Double.init).map { $0 / 20 }
     }
 }
+#endif

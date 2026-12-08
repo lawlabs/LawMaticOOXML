@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import Foundation
 
@@ -615,3 +616,4 @@ private extension XMLElement {
         addChild(element)
     }
 }
+#endif

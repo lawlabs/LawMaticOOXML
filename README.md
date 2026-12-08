@@ -79,24 +79,33 @@ LMPM_TEMPLATES="/Users/sergey/LawMatic Share/Шаблоны/LMPM" swift test
 
 Без переменной он пропускается — рабочие шаблоны в репозитории не лежат.
 
-## Требования
-
-- macOS 13+, Swift 6.0
-- [ZIPFoundation](https://github.com/weichsel/ZIPFoundation) 0.9.20
-
-Слой проекции в редактор использует AppKit. Если понадобится iOS, пакет
-разделяется на ядро (Foundation) и проекцию (AppKit).
-
 ## Подключение
 
-В Xcode: **File → Add Package Dependencies → Add Local…** и выбрать папку пакета,
-либо в `Package.swift`:
+Swift 6.0+, macOS 13+ и iOS/iPadOS 16+. Пакет использует ZIPFoundation 0.9.20.
+Добавьте репозиторий в Swift Package Dependencies в Xcode и выберите нужные продукты.
+
+| Продукт SwiftPM | Платформы | Назначение |
+|---|---|---|
+| `LegalDocumentKit` | macOS, iOS/iPadOS | Подстановка значений, условий и повторяющихся блоков в существующий шаблон Word. |
+| `LawMaticOOXMLCore` | macOS, iOS/iPadOS | Создание редактируемого DOCX из абзацев и таблиц или упаковка готовых OOXML-частей через `DOCXArchive.make(parts:)`. |
+| `LawMaticOOXML` | macOS | Работа с разметкой Word и преобразование содержимого для редактора на AppKit. |
+
+Для простого отчёта, который формируется в приложении:
 
 ```swift
-dependencies: [
-    .package(path: "../LawMaticOOXML")
-]
+import LawMaticOOXMLCore
+
+let document = DOCXDocument(blocks: [
+    .paragraph("Реестр"),
+    .table(.init(header: ["№", "Название"], rows: [["1", "Документ"]]))
+], footer: "LawMatic")
+
+let data = try document.data()
 ```
+
+Для отчёта со своей OOXML-разметкой передайте в `DOCXArchive.make(parts:)`
+части документа, таблицу типов и отношения. Приложение выбирает данные,
+назначение файла и способ сохранения.
 
 ## Проверка
 

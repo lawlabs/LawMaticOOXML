@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import Foundation
 
@@ -196,3 +197,4 @@ private extension XMLElement {
         attributes?.first { $0.lmHFLocalName == localName }?.stringValue
     }
 }
+#endif

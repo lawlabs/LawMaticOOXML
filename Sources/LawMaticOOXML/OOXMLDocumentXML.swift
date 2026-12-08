@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 struct OOXMLDocumentXML {
@@ -767,3 +768,4 @@ private extension Collection {
         indices.contains(index) ? self[index] : nil
     }
 }
+#endif

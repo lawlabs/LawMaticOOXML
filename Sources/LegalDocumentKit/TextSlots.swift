@@ -13,35 +13,35 @@ struct TextSlots {
         let replacement: String
     }
 
-    private let elements: [XMLElement]
+    private let elements: [TemplateXMLElement]
     private var texts: [String]
     let joined: String
 
-    init(paragraph: XMLElement) {
-        var found: [XMLElement] = []
-        Self.collect(from: paragraph, into: &found, isRoot: true)
+    init(paragraph: TemplateXMLElement) {
+        var found: [TemplateXMLElement] = []
+        Self.collect(from: paragraph, into: &found)
         elements = found
-        texts = found.map { $0.stringValue ?? "" }
+        texts = found.map(\.text)
         joined = texts.joined()
     }
 
-    private static func collect(from element: XMLElement, into found: inout [XMLElement], isRoot: Bool) {
-        for child in element.children ?? [] {
-            guard let child = child as? XMLElement else { continue }
+    private static func collect(from element: TemplateXMLElement, into found: inout [TemplateXMLElement]) {
+        for child in element.children {
+            guard let child = child.element else { continue }
             // Во вложенный абзац (надпись, вставленный блок) не спускаемся: у него свой текст.
-            if child.localName == "p", !isRoot { continue }
-            if child.localName == "t" {
+            if child.wordName == "p" { continue }
+            if child.wordName == "t" {
                 found.append(child)
             } else {
-                collect(from: child, into: &found, isRoot: false)
+                collect(from: child, into: &found)
             }
         }
     }
 
     func edit(_ range: Range<String.Index>, with replacement: String) -> Edit {
         Edit(
-            start: joined.distance(from: joined.startIndex, to: range.lowerBound),
-            end: joined.distance(from: joined.startIndex, to: range.upperBound),
+            start: range.lowerBound.utf16Offset(in: joined),
+            end: range.upperBound.utf16Offset(in: joined),
             replacement: replacement
         )
     }
@@ -49,12 +49,12 @@ struct TextSlots {
     mutating func apply(_ edits: [Edit]) {
         guard !edits.isEmpty else { return }
         let ordered = edits.sorted { $0.start < $1.start }
-        let characters = Array(joined)
+        let units = Array(joined.utf16)
 
         var offset = 0
         for (slotIndex, text) in texts.enumerated() {
             let start = offset
-            let end = offset + text.count
+            let end = offset + text.utf16.count
             offset = end
 
             let touching = ordered.filter { $0.start < end && $0.end > start || ($0.start == $0.end && $0.start >= start && $0.start < end) }
@@ -64,28 +64,19 @@ struct TextSlots {
             var position = start
             for edit in touching {
                 if edit.start > position {
-                    buffer += String(characters[position..<min(edit.start, end)])
+                    buffer += String(decoding: units[position..<min(edit.start, end)], as: UTF16.self)
                 }
-                if edit.start >= start && edit.start < end || (edit.start == start) {
+                if edit.start >= start && edit.start < end {
                     buffer += edit.replacement
                 }
                 position = max(position, min(edit.end, end))
             }
             if position < end {
-                buffer += String(characters[position..<end])
+                buffer += String(decoding: units[position..<end], as: UTF16.self)
             }
             texts[slotIndex] = buffer
-            elements[slotIndex].stringValue = buffer
-            preserveSpace(elements[slotIndex])
-        }
-    }
-
-    /// Без `xml:space="preserve"` Word срежет ведущие и хвостовые пробелы,
-    /// а после вырезанного тега они часто как раз и остаются.
-    private func preserveSpace(_ element: XMLElement) {
-        if element.attribute(forName: "xml:space") != nil { return }
-        if let attribute = XMLNode.attribute(withName: "xml:space", stringValue: "preserve") as? XMLNode {
-            element.addAttribute(attribute)
+            elements[slotIndex].children = [.text(buffer)]
+            elements[slotIndex].attributes["xml:space"] = "preserve"
         }
     }
 }

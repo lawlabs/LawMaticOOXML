@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import Foundation
 import Testing
@@ -1401,3 +1402,4 @@ struct OOXMLPackageTests {
         return try #require(archive.data)
     }
 }
+#endif

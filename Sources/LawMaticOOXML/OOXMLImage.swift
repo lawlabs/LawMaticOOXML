@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import Foundation
 
@@ -341,3 +342,4 @@ private extension XMLElement {
         }?.stringValue
     }
 }
+#endif

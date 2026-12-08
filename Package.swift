@@ -4,36 +4,28 @@ import PackageDescription
 
 let package = Package(
     name: "LawMaticOOXML",
-    platforms: [
-        .macOS(.v13)
-    ],
+    platforms: [.macOS(.v13), .iOS(.v16)],
     products: [
         .library(name: "LawMaticOOXML", targets: ["LawMaticOOXML"]),
+        .library(name: "LawMaticOOXMLCore", targets: ["LawMaticOOXMLCore"]),
         .library(name: "LegalDocumentKit", targets: ["LegalDocumentKit"])
     ],
     dependencies: [
-        .package(
-            url: "https://github.com/weichsel/ZIPFoundation.git",
-            exact: "0.9.20"
-        )
+        .package(url: "https://github.com/weichsel/ZIPFoundation.git", exact: "0.9.20")
     ],
     targets: [
-        .target(
-            name: "LawMaticOOXML",
-            dependencies: ["ZIPFoundation"]
-        ),
-        .target(
-            name: "LegalDocumentKit",
-            dependencies: ["LawMaticOOXML"]
-        ),
+        .target(name: "LawMaticOOXML", dependencies: ["LawMaticOOXMLCore"]),
+        .target(name: "LawMaticOOXMLCore", dependencies: ["ZIPFoundation"]),
+        .target(name: "LegalDocumentKit", dependencies: ["LawMaticOOXMLCore"]),
         .testTarget(
             name: "LegalDocumentKitTests",
-            dependencies: ["LegalDocumentKit", "LawMaticOOXML", "ZIPFoundation"],
+            dependencies: ["LegalDocumentKit", "LawMaticOOXMLCore"],
             resources: [.copy("Templates")]
         ),
         .testTarget(
             name: "LawMaticOOXMLTests",
             dependencies: ["LawMaticOOXML", "ZIPFoundation"]
-        )
+        ),
+        .testTarget(name: "LawMaticOOXMLCoreTests", dependencies: ["LawMaticOOXMLCore"])
     ]
 )

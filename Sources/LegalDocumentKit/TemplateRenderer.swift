@@ -1,5 +1,5 @@
 import Foundation
-import LawMaticOOXML
+import LawMaticOOXMLCore
 
 /// Сборка документа по шаблону DOCX.
 ///
@@ -11,14 +11,14 @@ public struct TemplateRenderer: Sendable {
 
     /// Части пакета, в которых ищем теги. Тело документа плюс колонтитулы.
     private static func isRenderable(part path: String) -> Bool {
-        path == "word/document.xml"
+        path == DOCXArchive.mainDocumentPath
             || path.range(of: #"^word/(header|footer)\d*\.xml$"#, options: .regularExpression) != nil
     }
 
     public func render(templateData: Data, source: DocumentDataSource) throws -> RenderResult {
-        let package: OOXMLPackage
+        let package: DOCXArchive
         do {
-            package = try OOXMLPackage(data: templateData)
+            package = try DOCXArchive(data: templateData)
         } catch {
             throw TemplateError.notADocxPackage
         }
@@ -27,16 +27,17 @@ public struct TemplateRenderer: Sendable {
         var updated: [String: Data] = [:]
 
         for (path, data) in package.parts where Self.isRenderable(part: path) {
-            let document: XMLDocument
+            let document: TemplateXMLDocument
             do {
-                document = try XMLDocument(data: data, options: [.nodePreserveAll])
+                document = try TemplateXMLDocument(data: data)
             } catch {
                 throw TemplateError.brokenPart(path)
             }
-            guard let root = document.rootElement() else { continue }
-            var scope = RenderScope(source: source)
-            render(node: root, scope: &scope, report: &report)
-            updated[path] = document.xmlData(options: [.nodePreserveAll])
+            guard let root = document.root else { throw TemplateError.brokenPart(path) }
+            let before = document.xmlString()
+            render(node: root, scope: RenderScope(source: source), report: &report)
+            let after = document.xmlString()
+            if before != after { updated[path] = Data(after.utf8) }
         }
 
         return RenderResult(data: try package.dataByUpdatingParts(updating: updated), report: report)
@@ -49,24 +50,24 @@ public struct TemplateRenderer: Sendable {
         "document", "body", "tbl", "tr", "tc", "sdt", "sdtContent", "txbxContent", "hdr", "ftr"
     ]
 
-    private func render(node: XMLElement, scope: inout RenderScope, report: inout RenderReport) {
-        if node.localName == "p" {
+    private func render(node: TemplateXMLElement, scope: RenderScope, report: inout RenderReport) {
+        if node.wordName == "p" {
             renderParagraph(node, scope: scope, report: &report)
             return
         }
-        guard let name = node.localName, Self.containers.contains(name) else { return }
+        guard let name = node.wordName, Self.containers.contains(name) else { return }
         renderChildren(of: node, scope: scope, report: &report)
     }
 
     /// Блочные конструкции живут на уровне соседних абзацев одного родителя —
     /// так устроены все блоки в рабочих шаблонах.
-    private func renderChildren(of container: XMLElement, scope: RenderScope, report: inout RenderReport) {
-        let children = (container.children ?? []).compactMap { $0 }
-        var output: [XMLNode] = []
+    private func renderChildren(of container: TemplateXMLElement, scope: RenderScope, report: inout RenderReport) {
+        let children = container.children
+        var output: [TemplateXMLNode] = []
         var index = 0
 
         while index < children.count {
-            guard let element = children[index] as? XMLElement else {
+            guard let element = children[index].element else {
                 output.append(children[index])
                 index += 1
                 continue
@@ -93,18 +94,16 @@ public struct TemplateRenderer: Sendable {
                     ? Array(children[(index + 1)..<(parts.elseIndex ?? parts.endIndex)])
                     : parts.elseIndex.map { Array(children[($0 + 1)..<parts.endIndex]) } ?? []
                 for node in taken {
-                    if let child = node as? XMLElement {
-                        var inner = scope
-                        render(node: child, scope: &inner, report: &report)
+                    if let child = node.element {
+                        render(node: child, scope: scope, report: &report)
                     }
                     output.append(node)
                 }
                 index = parts.endIndex + 1
 
             case .content:
-                var inner = scope
-                render(node: element, scope: &inner, report: &report)
-                output.append(element)
+                render(node: element, scope: scope, report: &report)
+                output.append(.element(element))
                 index += 1
 
             case .strayClose, .strayElse:
@@ -112,19 +111,15 @@ public struct TemplateRenderer: Sendable {
             }
         }
 
-        for child in children { child.detach() }
-        for node in output {
-            node.detach()
-            container.addChild(node)
-        }
+        container.children = output
     }
 
     private func repeated(
-        body: [XMLNode],
+        body: [TemplateXMLNode],
         setName: String,
         scope: RenderScope,
         report: inout RenderReport
-    ) -> [XMLNode] {
+    ) -> [TemplateXMLNode] {
         guard let rows = scope.source.rows(for: setName) else {
             report.missingRowSets.insert(setName)
             return []
@@ -133,13 +128,13 @@ public struct TemplateRenderer: Sendable {
             report.emptyRowSets.insert(setName)
             return []
         }
-        var output: [XMLNode] = []
+        var output: [TemplateXMLNode] = []
         for (offset, row) in rows.enumerated() {
-            var rowScope = scope.pushing(set: setName, row: row, number: offset + 1)
+            let rowScope = scope.pushing(set: setName, row: row, number: offset + 1)
             for node in body {
-                guard let copy = node.copy() as? XMLNode else { continue }
-                if let element = copy as? XMLElement {
-                    render(node: element, scope: &rowScope, report: &report)
+                let copy = node.copied()
+                if let element = copy.element {
+                    render(node: element, scope: rowScope, report: &report)
                 }
                 output.append(copy)
             }
@@ -161,8 +156,8 @@ public struct TemplateRenderer: Sendable {
 
     /// Тег, оставшийся в абзаце непарным, делает абзац маркером блока. Если все теги
     /// абзаца парны внутри него самого — это обычный абзац со строчными конструкциями.
-    private func blockRole(of element: XMLElement, report: inout RenderReport) -> BlockRole {
-        guard element.localName == "p" else { return .content }
+    private func blockRole(of element: TemplateXMLElement, report: inout RenderReport) -> BlockRole {
+        guard element.wordName == "p" else { return .content }
         let slots = TextSlots(paragraph: element)
         guard slots.joined.contains("{{") else { return .content }
         var problems: [String] = []
@@ -208,14 +203,14 @@ public struct TemplateRenderer: Sendable {
     }
 
     private func matchingEnd(
-        in children: [XMLNode],
+        in children: [TemplateXMLNode],
         from start: Int,
         opening: Opening,
         report: inout RenderReport
     ) -> Int? {
         var depth = 0
         for index in (start + 1)..<children.count {
-            guard let element = children[index] as? XMLElement else { continue }
+            guard let element = children[index].element else { continue }
             var ignored = RenderReport()
             switch blockRole(of: element, report: &ignored) {
             case .eachStart where opening == .each: depth += 1
@@ -231,7 +226,7 @@ public struct TemplateRenderer: Sendable {
         return nil
     }
 
-    private func closes(_ element: XMLElement, opening: Opening) -> Bool {
+    private func closes(_ element: TemplateXMLElement, opening: Opening) -> Bool {
         var problems: [String] = []
         let tags = TemplateLexer.tags(in: TextSlots(paragraph: element).joined, problems: &problems).map(\.tag)
         return tags.contains { tag in
@@ -243,7 +238,7 @@ public struct TemplateRenderer: Sendable {
     }
 
     private func ifParts(
-        in children: [XMLNode],
+        in children: [TemplateXMLNode],
         from start: Int,
         report: inout RenderReport
     ) -> (elseIndex: Int?, endIndex: Int)? {
@@ -251,7 +246,7 @@ public struct TemplateRenderer: Sendable {
         var elseIndex: Int?
         var depth = 0
         for index in (start + 1)..<end {
-            guard let element = children[index] as? XMLElement else { continue }
+            guard let element = children[index].element else { continue }
             var ignored = RenderReport()
             switch blockRole(of: element, report: &ignored) {
             case .ifStart: depth += 1
@@ -266,7 +261,7 @@ public struct TemplateRenderer: Sendable {
     // MARK: абзац
 
     /// Подстановка значений и строчные `{{#если}}` внутри одного абзаца.
-    private func renderParagraph(_ paragraph: XMLElement, scope: RenderScope, report: inout RenderReport) {
+    private func renderParagraph(_ paragraph: TemplateXMLElement, scope: RenderScope, report: inout RenderReport) {
         var slots = TextSlots(paragraph: paragraph)
         guard slots.joined.contains("{{") else { return }
 

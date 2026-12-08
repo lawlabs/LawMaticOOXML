@@ -1,35 +1,24 @@
+#if os(macOS)
 import AppKit
 import Foundation
-import ZIPFoundation
+import LawMaticOOXMLCore
 
 public struct OOXMLPackage: @unchecked Sendable {
-    public static let mainDocumentPath = "word/document.xml"
+    public static let mainDocumentPath = DOCXArchive.mainDocumentPath
 
     public let originalData: Data
     public private(set) var parts: [String: Data]
 
     public init(data: Data) throws {
-        let archive: Archive
         do {
-            archive = try Archive(data: data, accessMode: .read, pathEncoding: nil)
-        } catch {
+            let archive = try DOCXArchive(data: data)
+            originalData = archive.originalData
+            parts = archive.parts
+        } catch DOCXArchive.ArchiveError.invalidArchive {
             throw OOXMLPackageError.invalidPackage
-        }
-
-        var loaded: [String: Data] = [:]
-        for entry in archive where entry.type == .file {
-            var value = Data()
-            _ = try archive.extract(entry) { chunk in
-                value.append(chunk)
-            }
-            loaded[entry.path] = value
-        }
-
-        guard loaded[Self.mainDocumentPath] != nil else {
+        } catch DOCXArchive.ArchiveError.missingMainDocument {
             throw OOXMLPackageError.missingMainDocument
         }
-        originalData = data
-        parts = loaded
     }
 
     public func compatibilityReport(editorText: String) -> OOXMLCompatibilityReport {
@@ -426,22 +415,7 @@ public struct OOXMLPackage: @unchecked Sendable {
     }
 
     static func createArchive(parts: [String: Data]) throws -> Data {
-        let archive = try Archive(accessMode: .create)
-        for path in parts.keys.sorted() {
-            guard let data = parts[path] else { continue }
-            try archive.addEntry(
-                with: path,
-                type: .file,
-                uncompressedSize: Int64(data.count),
-                compressionMethod: .deflate,
-                provider: { position, size in
-                    let lower = Int(position)
-                    let upper = min(lower + size, data.count)
-                    return data.subdata(in: lower..<upper)
-                }
-            )
-        }
-        guard let data = archive.data else { throw OOXMLPackageError.invalidPackage }
-        return data
+        try DOCXArchive.make(parts: parts)
     }
 }
+#endif
