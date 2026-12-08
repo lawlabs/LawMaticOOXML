@@ -16,7 +16,14 @@ let package = Package(
     targets: [
         .target(name: "LawMaticOOXML", dependencies: ["LawMaticOOXMLCore"]),
         .target(name: "LawMaticOOXMLCore", dependencies: ["ZIPFoundation"]),
-        .target(name: "LegalDocumentKit", dependencies: ["LawMaticOOXMLCore"]),
+        .target(
+            name: "LegalDocumentKit",
+            dependencies: [
+                "LawMaticOOXMLCore",
+                // Existing macOS consumers import the editor module through this product.
+                .target(name: "LawMaticOOXML", condition: .when(platforms: [.macOS]))
+            ]
+        ),
         .testTarget(
             name: "LegalDocumentKitTests",
             dependencies: ["LegalDocumentKit", "LawMaticOOXMLCore"],

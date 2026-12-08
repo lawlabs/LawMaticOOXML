@@ -65,6 +65,25 @@ struct PortableTemplateTests {
         #expect(result.report.isClean)
     }
 
+    @Test func appliesRunEditsAfterACombiningCharacterThatSpansRuns() throws {
+        let body = """
+        <w:document xmlns:w="\(Self.namespace)"><w:body><w:p>
+        <w:r><w:t>е</w:t></w:r><w:r><w:t>\u{0301} {{поле}}</w:t></w:r>
+        </w:p></w:body></w:document>
+        """
+        let template = try DOCXArchive.make(parts: [Self.main: Data(body.utf8)])
+        let result = try TemplateRenderer().render(
+            templateData: template,
+            source: StaticDataSource(values: ["поле": .text("значение")])
+        )
+        let archive = try DOCXArchive(data: result.data)
+        let xml = try #require(archive.parts[Self.main])
+        let content = String(decoding: xml, as: UTF8.self)
+        #expect(content.contains("<w:t>е</w:t>"))
+        #expect(content.contains("<w:t xml:space=\"preserve\">\u{0301} значение</w:t>"))
+        #expect(result.report.isClean)
+    }
+
     @Test func keepsOriginalArchiveIfNoTagsAreReplaced() throws {
         let blank = try DOCXDocument(blocks: []).data()
         #expect(try TemplateRenderer().render(templateData: blank, source: StaticDataSource()).data == blank)
