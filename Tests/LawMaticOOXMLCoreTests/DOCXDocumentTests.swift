@@ -25,6 +25,7 @@ struct DOCXDocumentTests {
         #expect(body.contains("Отчёт &lt;1&gt; &amp; приложение"))
         #expect(body.contains("<w:br/>"))
         #expect(body.contains("<w:tab/>"))
+        #expect(body.contains("<w:tbl><w:tblPr>"))
         #expect(body.contains("<w:tblHeader/>"))
         #expect(body.contains("<w:headerReference w:type=\"default\" r:id=\"rId-header\"/>"))
         #expect(body.contains("<w:footerReference w:type=\"default\" r:id=\"rId-footer\"/>"))

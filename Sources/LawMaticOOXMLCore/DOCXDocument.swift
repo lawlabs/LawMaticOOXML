@@ -131,7 +131,8 @@ public struct DOCXDocument: Sendable {
         }
 
         let header = table.header.map { row($0, isHeader: true) } ?? ""
-        return "<w:tbl><w:tblGrid>\(grid)</w:tblGrid>\(header)"
+        return "<w:tbl><w:tblPr><w:tblW w:w=\"9026\" w:type=\"dxa\"/></w:tblPr>"
+            + "<w:tblGrid>\(grid)</w:tblGrid>\(header)"
             + table.rows.map { row($0) }.joined() + "</w:tbl>"
     }
 }
