@@ -104,6 +104,7 @@ public struct OOXMLSectionLayout: Equatable, Sendable, Identifiable {
     public let id: Int
     public let startParagraphIndex: Int
     public let endParagraphIndex: Int
+    /// How this section begins relative to the preceding section.
     public let breakKind: BreakKind
     public let pageLayout: OOXMLPageLayout
 
@@ -328,6 +329,9 @@ enum OOXMLParagraphFormatting {
         guard paragraphElements.count == expectedParagraphs.count else { return }
 
         let styleModel = try readStyles(parts["word/styles.xml"])
+        let implicitWidowControl = styleModel.defaultParagraphStyleID.flatMap {
+            resolvedStyle($0, styles: styleModel.styles, visited: []).widowControl
+        }
         let defaultTabInterval = try readDefaultTabInterval(parts["word/settings.xml"])
         let ranges = paragraphRanges(in: attributedString.string)
         guard ranges.count == paragraphElements.count else { return }
@@ -340,6 +344,10 @@ enum OOXMLParagraphFormatting {
             var values = styleModel.defaults
             if let styleID {
                 values.overlay(resolvedStyle(styleID, styles: styleModel.styles, visited: []))
+            } else if let implicitWidowControl {
+                // Inherit only the widow setting from the implicit paragraph
+                // style here. Other projection behaviour is unchanged.
+                values.widowControl = implicitWidowControl
             }
             values.overlay(readParagraphValues(directProperties))
 
@@ -360,8 +368,8 @@ enum OOXMLParagraphFormatting {
 
     private static func readStyles(
         _ data: Data?
-    ) throws -> (defaults: Values, styles: [String: StyleDefinition]) {
-        guard let data else { return (Values(), [:]) }
+    ) throws -> (defaults: Values, styles: [String: StyleDefinition], defaultParagraphStyleID: String?) {
+        guard let data else { return (Values(), [:], nil) }
         let document = try XMLDocument(data: data, options: [.nodePreserveAll])
         let defaultProperties = try document.nodes(
             forXPath: "//*[local-name()='docDefaults']/*[local-name()='pPrDefault']/*[local-name()='pPr']"
@@ -369,16 +377,21 @@ enum OOXMLParagraphFormatting {
         let defaults = readParagraphValues(defaultProperties)
 
         var styles: [String: StyleDefinition] = [:]
+        var defaultParagraphStyleID: String?
         for node in try document.nodes(forXPath: "//*[local-name()='style']") {
             guard let element = node as? XMLElement,
                   element.lmAttribute("type") == "paragraph",
                   let identifier = element.lmAttribute("styleId") else { continue }
+            if element.parent?.lmLocalName == "styles",
+               ["1", "true", "on"].contains(element.lmAttribute("default") ?? "") {
+                defaultParagraphStyleID = identifier
+            }
             styles[identifier] = StyleDefinition(
                 basedOn: element.lmChild("basedOn")?.lmAttribute("val"),
                 paragraphValues: readParagraphValues(element.lmChild("pPr"))
             )
         }
-        return (defaults, styles)
+        return (defaults, styles, defaultParagraphStyleID)
     }
 
     private static func resolvedStyle(
@@ -569,48 +582,85 @@ enum OOXMLSectionProjection {
         }
     }
 
-    /// Inserts protected form-feed controls at page-section boundaries. TextKit
-    /// natively flows the following glyph into the next text container. Editor
-    /// snapshots remove these synthetic controls before OOXML comparison/save.
+    /// Inserts protected form-feed controls at section boundaries and before
+    /// paragraphs whose resolved formatting requires a new page. A section's
+    /// w:type describes its start relative to the preceding section, even
+    /// though w:sectPr sits at its own end. Synthetic controls are not saved.
     static func insertPageBreakControls(
         _ layout: OOXMLDocumentLayout,
         into value: NSMutableAttributedString
     ) -> [Int] {
         let ranges = paragraphRanges(in: value.string)
-        let sections = layout.sections.dropLast().filter { section in
-            switch section.breakKind {
-            case .nextColumn:
-                return true
-            case .continuous:
-                guard layout.sections.indices.contains(section.id + 1) else { return false }
-                return section.pageLayout.resolvedColumns
-                    != layout.sections[section.id + 1].pageLayout.resolvedColumns
-            default:
-                return true
+        let text = value.string as NSString
+        var boundaries: [Int: (kind: OOXMLSectionLayout.BreakKind, sectionID: Int)] = [:]
+        for (outgoing, incoming) in zip(layout.sections, layout.sections.dropFirst()) {
+            guard ranges.indices.contains(outgoing.endParagraphIndex) else { continue }
+            // Same-column continuous text already flows without a control.
+            if incoming.breakKind == .continuous,
+               outgoing.pageLayout.resolvedColumns == incoming.pageLayout.resolvedColumns {
+                continue
             }
+            boundaries[NSMaxRange(ranges[outgoing.endParagraphIndex])] = (incoming.breakKind, incoming.id)
         }
-        let locatedSections = sections.compactMap { section -> (OOXMLSectionLayout, Int)? in
-            guard ranges.indices.contains(section.endParagraphIndex) else { return nil }
-            return (section, NSMaxRange(ranges[section.endParagraphIndex]))
-        }.sorted { $0.1 < $1.1 }
-        let locations = locatedSections.map(\.1)
 
-        for (section, location) in locatedSections.reversed() {
-            var attributes: [NSAttributedString.Key: Any] = [
-                .ooxmlSyntheticSectionBreak: true,
-                .ooxmlSectionBreakKind: section.breakKind.rawValue,
-                .ooxmlSectionIndex: min(section.id + 1, layout.sections.count - 1)
-            ]
-            if value.length > 0 {
-                let probe = min(location, value.length - 1)
-                attributes.merge(value.attributes(at: probe, effectiveRange: nil)) {
-                    current, _ in current
+        // Skip the document start: its first paragraph is already on a new
+        // page. This reads resolved properties, including explicit false
+        // overrides of pageBreakBefore inherited from a style.
+        for range in ranges.dropFirst() {
+            let location = range.location
+            guard location < value.length,
+                  value.attribute(.ooxmlPageBreakBefore, at: location, effectiveRange: nil) as? Bool == true
+            else { continue }
+
+            if let sectionBreak = boundaries[location] {
+                // A coincident parity break already starts a page. Otherwise
+                // the paragraph's page requirement takes precedence over a
+                // same-page column transition without adding a second control.
+                if sectionBreak.kind == .continuous || sectionBreak.kind == .nextColumn {
+                    boundaries[location] = (.nextPage, sectionBreak.sectionID)
                 }
-                attributes[.ooxmlSyntheticSectionBreak] = true
-                attributes[.ooxmlSectionBreakKind] = section.breakKind.rawValue
-                attributes[.ooxmlSectionIndex] = min(section.id + 1, layout.sections.count - 1)
+                continue
             }
-            value.insert(NSAttributedString(string: "\u{000C}", attributes: attributes), at: location)
+
+            // Reuse a real page break at the paragraph boundary. Its character
+            // remains in the snapshot; only an editor-side type is attached so
+            // a multi-column layout can finish the physical page as well.
+            let explicitBreak: Int?
+            if text.character(at: location) == 0x000C {
+                explicitBreak = location
+            } else if location >= 2,
+                      text.character(at: location - 1) == 0x000A,
+                      text.character(at: location - 2) == 0x000C {
+                explicitBreak = location - 2
+            } else {
+                explicitBreak = nil
+            }
+            if let explicitBreak {
+                value.addAttribute(
+                    .ooxmlSectionBreakKind,
+                    value: OOXMLSectionLayout.BreakKind.nextPage.rawValue,
+                    range: NSRange(location: explicitBreak, length: 1)
+                )
+                continue
+            }
+            let sectionID = value.attribute(.ooxmlSectionIndex, at: location, effectiveRange: nil) as? Int ?? 0
+            boundaries[location] = (.nextPage, sectionID)
+        }
+
+        let locations = boundaries.keys.sorted()
+        for location in locations.reversed() {
+            guard let boundary = boundaries[location] else { continue }
+            var control = value.length > 0
+                ? value.attributes(at: min(location, value.length - 1), effectiveRange: nil)
+                : [:]
+            control.removeValue(forKey: .attachment)
+            control.removeValue(forKey: .ooxmlDrawingID)
+            control.removeValue(forKey: .link)
+            control.removeValue(forKey: .ooxmlPageBreakBefore)
+            control[.ooxmlSyntheticSectionBreak] = true
+            control[.ooxmlSectionBreakKind] = boundary.kind.rawValue
+            control[.ooxmlSectionIndex] = boundary.sectionID
+            value.insert(NSAttributedString(string: "\u{000C}", attributes: control), at: location)
         }
         return locations
     }

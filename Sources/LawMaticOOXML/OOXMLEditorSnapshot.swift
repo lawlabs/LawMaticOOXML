@@ -213,7 +213,21 @@ public struct OOXMLEditorSnapshot: Equatable, @unchecked Sendable {
     }
 
     public func textStyle(atUTF16Offset offset: Int) -> OOXMLEditorTextStyle? {
-        textRuns.first { NSLocationInRange(offset, $0.range) }?.style
+        textRun(atUTF16Offset: offset)?.style
+    }
+
+    /// NSAttributedString enumerates disjoint, ordered ranges; seeking by
+    /// their end avoids rescanning every previous run for each style boundary.
+    func textRun(atUTF16Offset offset: Int) -> TextRun? {
+        var lower = 0
+        var upper = textRuns.count
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if NSMaxRange(textRuns[middle].range) <= offset { lower = middle + 1 }
+            else { upper = middle }
+        }
+        guard lower < textRuns.count, NSLocationInRange(offset, textRuns[lower].range) else { return nil }
+        return textRuns[lower]
     }
 
     public func paragraphStyle(at index: Int) -> OOXMLEditorParagraphStyle? {

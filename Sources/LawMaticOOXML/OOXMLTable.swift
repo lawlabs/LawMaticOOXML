@@ -47,7 +47,10 @@ public struct OOXMLTableRow: Equatable, Sendable, Identifiable {
     public let index: Int
     public let heightPoints: Double?
     public let heightRule: OOXMLTableRowHeightRule
+    /// Direct row property only. If the row is taller than a page, layout
+    /// must still offer a way for its content to flow across pages.
     public let preventsPageBreak: Bool
+    /// Direct row property only; use the table's leading-header count for repetition.
     public let repeatsAsHeader: Bool
 
     public init(
@@ -153,6 +156,15 @@ public struct OOXMLTableDescriptor: Equatable, Sendable, Identifiable {
     public let alignment: OOXMLTableAlignment
     public let indentPoints: Double
     public let availableWidthPoints: Double
+    /// True if an XML descendant is another WordprocessingML table. The
+    /// catalog describes this outer table, not the layout of its descendants.
+    public let containsNestedTables: Bool
+
+    /// Word repeats only consecutive marked rows starting at the first row.
+    /// A mark after the first unmarked row does not make a repeating header.
+    public var repeatingHeaderRowCount: Int {
+        rows.prefix(while: \.repeatsAsHeader).count
+    }
 
     public init(
         id: String,
@@ -164,7 +176,8 @@ public struct OOXMLTableDescriptor: Equatable, Sendable, Identifiable {
         layoutMode: OOXMLTableLayoutMode = .automatic,
         alignment: OOXMLTableAlignment = .left,
         indentPoints: Double = 0,
-        availableWidthPoints: Double? = nil
+        availableWidthPoints: Double? = nil,
+        containsNestedTables: Bool = false
     ) {
         self.id = id
         self.columnWidthsPoints = columnWidthsPoints
@@ -176,6 +189,7 @@ public struct OOXMLTableDescriptor: Equatable, Sendable, Identifiable {
         self.alignment = alignment
         self.indentPoints = indentPoints
         self.availableWidthPoints = availableWidthPoints ?? columnWidthsPoints.reduce(0, +)
+        self.containsNestedTables = containsNestedTables
     }
 }
 
@@ -215,6 +229,9 @@ extension OOXMLPackage {
         let availableWidth = (try? documentLayout().primaryPageLayout.contentWidthPoints) ?? 468
         var tables: [OOXMLTableDescriptor] = []
         for (tableIndex, table) in tableNodes.enumerated() {
+            let namespace = table.uri
+            let containsNestedTables = try table.nodes(forXPath: "descendant::*[local-name()='tbl']")
+                .contains { $0.uri == namespace }
             let grid = table.lmTableChild("tblGrid")?.children?.compactMap { $0 as? XMLElement }
                 .filter { $0.lmTableLocalName == "gridCol" }
                 .compactMap { $0.lmTableTwips("w") } ?? []
@@ -390,8 +407,8 @@ extension OOXMLPackage {
                     index: rowIndex,
                     heightPoints: height?.lmTableTwips("val"),
                     heightRule: rule,
-                    preventsPageBreak: properties?.lmTableChild("cantSplit") != nil,
-                    repeatsAsHeader: properties?.lmTableChild("tblHeader") != nil
+                    preventsPageBreak: properties?.lmTableChild("cantSplit")?.lmTableOnOffEnabled ?? false,
+                    repeatsAsHeader: properties?.lmTableChild("tblHeader")?.lmTableOnOffEnabled ?? false
                 )
             }
             tables.append(OOXMLTableDescriptor(
@@ -419,7 +436,8 @@ extension OOXMLPackage {
                 layoutMode: layoutMode,
                 alignment: alignment,
                 indentPoints: indent,
-                availableWidthPoints: availableWidth
+                availableWidthPoints: availableWidth,
+                containsNestedTables: containsNestedTables
             ))
         }
         return OOXMLTableCatalog(tables: tables)
@@ -1457,6 +1475,16 @@ private extension XMLElement {
                 return names.contains(localName)
             }
             .forEach { $0.detach() }
+    }
+
+    /// OnOffOnly elements are enabled by presence when w:val is omitted.
+    /// Besides on/off, accept legacy lexical variants on read. Saving the
+    /// package preserves the source XML rather than normalizing the flags.
+    var lmTableOnOffEnabled: Bool {
+        switch lmTableAttribute("val") {
+        case nil, "on", "1", "true": return true
+        default: return false
+        }
     }
 
     var lmTableIntValue: Int? { lmTableAttribute("val").flatMap(Int.init) }

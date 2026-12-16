@@ -64,6 +64,7 @@ public enum OOXMLPackageError: LocalizedError, Equatable {
     case unsafeTextMapping
     case unsupportedParagraphStructureChange
     case unsafeStructuralParagraphEdit
+    case unsafeRunFormatting
     case unsafeDrawingEdit
     case unsupportedTableStructureEdit
 
@@ -79,6 +80,8 @@ public enum OOXMLPackageError: LocalizedError, Equatable {
             return "Абзац нельзя вставить в этом месте без изменения структуры таблицы или другого контейнера DOCX."
         case .unsafeStructuralParagraphEdit:
             return "Этот абзац содержит поле, ссылку, формулу или другой сложный объект. Его разделение или объединение заблокировано, чтобы не потерять содержимое."
+        case .unsafeRunFormatting:
+            return "Форматирование нельзя безопасно перенести на выделенный фрагмент DOCX. Исходный документ не изменён."
         case .unsafeDrawingEdit:
             return "Изображение было удалено или перемещено как обычный символ. Используйте команды работы с изображениями, чтобы корректно изменить OOXML."
         case .unsupportedTableStructureEdit:
@@ -94,6 +97,8 @@ public enum OOXMLPackageError: LocalizedError, Equatable {
             return "Отмените последнее изменение или откройте документ в режиме совместимости."
         case .unsupportedParagraphStructureChange, .unsafeStructuralParagraphEdit:
             return "Отмените добавление или удаление абзаца. Обычное редактирование текста остаётся доступным."
+        case .unsafeRunFormatting:
+            return "Отмените изменение форматирования или выделите обычный текст вне поля, ссылки или другого сложного объекта."
         case .unsafeDrawingEdit:
             return "Отмените изменение и выберите изображение мышью для удаления, замены или перемещения."
         case .unsupportedTableStructureEdit:

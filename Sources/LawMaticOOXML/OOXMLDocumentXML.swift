@@ -75,7 +75,7 @@ struct OOXMLDocumentXML {
                     segmentIndex += 1
                     continue
                 }
-                let value = element.stringValue ?? ""
+                let value = element.wordTextPreservingLiteralSpaces
                 // AppKit turns an empty preserved `w:t` into one visible space.
                 // Keep that importer-specific view solely for safe recognition;
                 // the canonical editor projection still uses the real empty text.
@@ -138,7 +138,8 @@ struct OOXMLDocumentXML {
         let originalParagraphs = Self.editorParagraphTexts(original.text)
         let editedParagraphs = Self.editorParagraphTexts(edited.text)
 
-        guard originalParagraphs == paragraphTexts else {
+        guard originalParagraphs.count == paragraphTexts.count,
+              zip(originalParagraphs, paragraphTexts).allSatisfy({ Self.sameUTF16($0.0, $0.1) }) else {
             throw OOXMLPackageError.unsafeTextMapping
         }
 
@@ -184,47 +185,48 @@ struct OOXMLDocumentXML {
                 continue
             }
 
-            var slotTexts = Array(repeating: "", count: paragraph.slots.count)
-            for segmentIndex in 0...paragraph.boundaryCharacters.count {
-                let indices = paragraph.slots.indices.filter {
-                    paragraph.slots[$0].segmentIndex == segmentIndex
-                }
-                guard !indices.isEmpty else {
-                    if !(newSegments[safe: segmentIndex] ?? "").isEmpty {
-                        throw OOXMLPackageError.unsafeTextMapping
+            var slotTexts = paragraph.slots.map(\.originalText)
+            var slotOffsets = paragraph.slots.map(\.logicalOffsetUTF16)
+            if !Self.sameUTF16(paragraph.text, newText) {
+                var segmentStart = 0
+                for segmentIndex in newSegments.indices {
+                    let indices = paragraph.slots.indices.filter { paragraph.slots[$0].segmentIndex == segmentIndex }
+                    if !indices.isEmpty {
+                        let redistributed = Self.redistribute(
+                            oldSlotTexts: indices.map { paragraph.slots[$0].originalText },
+                            newText: newSegments[segmentIndex]
+                        )
+                        var offset = segmentStart
+                        for (position, slotIndex) in indices.enumerated() {
+                            slotTexts[slotIndex] = redistributed[position]
+                            slotOffsets[slotIndex] = offset
+                            offset += redistributed[position].utf16.count
+                        }
                     }
-                    continue
-                }
-                let redistributed = Self.redistribute(
-                    oldSlotTexts: indices.map { paragraph.slots[$0].originalText },
-                    newText: newSegments[safe: segmentIndex] ?? ""
-                )
-                for (offset, slotIndex) in indices.enumerated() {
-                    slotTexts[slotIndex] = redistributed[offset]
+                    segmentStart += newSegments[segmentIndex].utf16.count
+                    if segmentIndex < newBoundaries.count {
+                        segmentStart += String(newBoundaries[segmentIndex]).utf16.count
+                    }
                 }
             }
 
             for (slotIndex, slot) in paragraph.slots.enumerated() {
                 let value = slotTexts[slotIndex]
-                slot.element.stringValue = value
-                slot.element.setXMLSpacePreserveIfNeeded(for: value)
-
-                if !value.isEmpty,
-                   let run = slot.run,
-                   let editedStyle = edited.textStyle(
-                       atUTF16Offset: editedGlobalUTF16Offset
-                            + Self.logicalOffset(
-                                forPlainUTF16Offset: Self.utf16Offset(ofSlot: slotIndex, in: slotTexts),
-                                in: newText
-                            )
-                   ) {
-                    let originalStyle = original.textStyle(
-                        atUTF16Offset: originalGlobalUTF16Offset
-                            + slot.logicalOffsetUTF16
-                    )
-                    if originalStyle != editedStyle {
-                        run.apply(style: editedStyle)
-                    }
+                let unchanged = Self.sameUTF16(slot.originalText, value)
+                let pieces = try Self.formattingPieces(
+                    oldText: slot.originalText,
+                    newText: value,
+                    originalOffset: originalGlobalUTF16Offset + slot.logicalOffsetUTF16,
+                    editedOffset: editedGlobalUTF16Offset + slotOffsets[slotIndex],
+                    original: original,
+                    edited: edited,
+                    unchanged: unchanged
+                )
+                if pieces.contains(where: { !$0.change.isEmpty }) {
+                    try Self.applyFormatting(pieces, text: value, to: slot, in: paragraph)
+                } else if !unchanged {
+                    slot.element.stringValue = value
+                    slot.element.setXMLSpacePreserveIfNeeded(for: value)
                 }
             }
 
@@ -250,6 +252,134 @@ struct OOXMLDocumentXML {
         }
 
         return document.xmlData(options: [.nodePreserveAll])
+    }
+
+    private static func sameUTF16(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.utf16.elementsEqual(rhs.utf16)
+    }
+
+    private struct FormattingPiece {
+        var length: Int
+        let change: OOXMLRunStyleChange
+    }
+
+    /// The imported projection can split a single Word run many times. A
+    /// comparison at just the first offset changes the whole run or misses an
+    /// inner selection. Compare spans; coalesce equal deltas (including no-op
+    /// spans caused by non-formatting AppKit attributes).
+    private static func formattingPieces(
+        oldText: String, newText: String, originalOffset: Int, editedOffset: Int,
+        original: OOXMLEditorSnapshot, edited: OOXMLEditorSnapshot, unchanged: Bool
+    ) throws -> [FormattingPiece] {
+        let length = newText.utf16.count
+        guard length > 0 else { return [] }
+        let first = original.textRun(atUTF16Offset: originalOffset)
+        if !unchanged, let first, NSMaxRange(first.range) < originalOffset + oldText.utf16.count {
+            // A text edit within a run that the importer projected with mixed
+            // styling needs an explicit text+style mapping. Do not guess which
+            // original character styles the new positions should override.
+            throw OOXMLPackageError.unsafeRunFormatting
+        }
+        var pieces: [FormattingPiece] = []
+        var cursor = 0
+        while cursor < length {
+            let from = unchanged ? original.textRun(atUTF16Offset: originalOffset + cursor) : first
+            guard let to = edited.textRun(atUTF16Offset: editedOffset + cursor) else {
+                throw OOXMLPackageError.unsafeTextMapping
+            }
+            let oldEnd = unchanged ? from.map { NSMaxRange($0.range) - originalOffset } ?? length : length
+            let end = min(length, oldEnd, NSMaxRange(to.range) - editedOffset)
+            guard end > cursor, from != nil || oldText.isEmpty else {
+                throw OOXMLPackageError.unsafeTextMapping
+            }
+            let change = OOXMLRunStyleChange(from: from?.style ?? .init(), to: to.style)
+            if pieces.last?.change == change {
+                pieces[pieces.count - 1].length += end - cursor
+            } else {
+                pieces.append(FormattingPiece(length: end - cursor, change: change))
+            }
+            cursor = end
+        }
+        return pieces
+    }
+
+    private static func applyFormatting(
+        _ pieces: [FormattingPiece], text: String, to slot: TextSlot, in paragraph: Paragraph
+    ) throws {
+        guard let run = slot.run,
+              run.parent === paragraph.element,
+              slot.element.parent === run,
+              let name = run.name, let colon = name.firstIndex(of: ":") else {
+            throw OOXMLPackageError.unsafeRunFormatting
+        }
+        let prefix = String(name[..<colon])
+        let namespace = run.uri ?? run.resolveNamespace(forName: name)?.stringValue
+        guard namespace == "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                || namespace == "http://purl.oclc.org/ooxml/wordprocessingml/main" else {
+            throw OOXMLPackageError.unsafeRunFormatting
+        }
+        let children = (run.children ?? []).compactMap { $0 as? XMLElement }
+        let properties = children.first { $0.name == "\(prefix):rPr" }
+        // Only a plain, single-text run can be cloned. Do not duplicate run-
+        // level foreign identifiers, revisions, field tokens, or DrawingML.
+        // Leave the surrounding links, bookmarks, formulas and XML parts alone.
+        let safeRunAttributes: Set<String> = ["\(prefix):rsidR", "\(prefix):rsidRPr", "\(prefix):rsidDel"]
+        guard slot.element.name == "\(prefix):t",
+              children.count == (properties == nil ? 1 : 2),
+              children.contains(where: { $0 === slot.element }),
+              (run.children ?? []).allSatisfy({ node in
+                  node.kind == .element || (node.kind == .text && node.stringValue?.allSatisfy(\.isWhitespace) == true)
+              }),
+              (pieces.count == 1 || ((run.attributes ?? []).allSatisfy { safeRunAttributes.contains($0.name ?? "") }
+                  && (slot.element.attributes ?? []).allSatisfy { $0.name == "xml:space" }
+                  && (slot.element.children ?? []).allSatisfy { $0.kind == .text }
+                  && (properties?.attributes ?? []).isEmpty
+                  && (properties?.children ?? []).allSatisfy { node in
+                      if node.kind == .text { return node.stringValue?.allSatisfy(\.isWhitespace) == true }
+                      return node.kind == .element && node.name?.hasPrefix("\(prefix):") == true
+                          && node.localElementName != "rPrChange"
+                  })) else { throw OOXMLPackageError.unsafeRunFormatting }
+
+        if pieces.count == 1, let piece = pieces.first {
+            if !sameUTF16(slot.originalText, text) {
+                slot.element.stringValue = text
+                slot.element.setXMLSpacePreserveIfNeeded(for: text)
+            }
+            piece.change.apply(to: run, prefix: prefix)
+            return
+        }
+
+        guard let index = paragraph.element.indexOfChildIdentical(to: run) else {
+            throw OOXMLPackageError.unsafeRunFormatting
+        }
+        let nsText = text as NSString
+        var replacements: [XMLElement] = []
+        var cursor = 0
+        for piece in pieces {
+            let end = cursor + piece.length
+            // A split between a UTF-16 surrogate pair would introduce U+FFFD.
+            if end < nsText.length && (0xDC00...0xDFFF).contains(nsText.character(at: end)) {
+                throw OOXMLPackageError.unsafeRunFormatting
+            }
+            guard let clone = run.copy() as? XMLElement,
+                  let cloneText = clone.children?.compactMap({ $0 as? XMLElement }).first(where: {
+                      $0.name == "\(prefix):t"
+                  }) else { throw OOXMLPackageError.unsafeRunFormatting }
+            let value = nsText.substring(with: NSRange(location: cursor, length: piece.length))
+            cloneText.stringValue = value
+            // Keep an explicit preserve rule already on the source. Add the
+            // rule if whitespace is exposed at one of the new split edges.
+            if !cloneText.xmlSpaceIsPreserved {
+                cloneText.setXMLSpacePreserveIfNeeded(for: value)
+            }
+            piece.change.apply(to: clone, prefix: prefix)
+            replacements.append(clone)
+            cursor = end
+        }
+        run.detach()
+        for (offset, replacement) in replacements.enumerated() {
+            paragraph.element.insertChild(replacement, at: index + offset)
+        }
     }
 
     private static func differsOnlyByNumbering(
@@ -439,10 +569,6 @@ struct OOXMLDocumentXML {
         })
     }
 
-    private static func utf16Offset(ofSlot index: Int, in values: [String]) -> Int {
-        values.prefix(index).reduce(0) { $0 + ($1 as NSString).length }
-    }
-
     private static func objectCharacters(in value: String) -> [unichar] {
         let string = value as NSString
         return (0..<string.length)
@@ -484,16 +610,6 @@ struct OOXMLDocumentXML {
             }
         }
         return result
-    }
-
-    private static func logicalOffset(forPlainUTF16Offset target: Int, in logicalText: String) -> Int {
-        let string = logicalText as NSString
-        var plainOffset = 0
-        for logicalOffset in 0..<string.length {
-            if plainOffset >= target { return logicalOffset }
-            if string.character(at: logicalOffset) != 0xFFFC { plainOffset += 1 }
-        }
-        return string.length
     }
 
     /// Keeps the original run assignment for surviving characters and assigns inserted
@@ -553,6 +669,102 @@ struct OOXMLDocumentXML {
     }
 }
 
+/// A projection does not know which styles come from rPr, defaults or named
+/// styles. Serialize only properties the user actually changed. Explicit
+/// false is essential: removing the element would re-inherit a true value.
+private struct OOXMLRunStyleChange: Equatable {
+    private static let propertyOrder = [
+        "rStyle", "rFonts", "b", "bCs", "i", "iCs", "caps", "smallCaps", "strike", "dstrike", "outline", "shadow",
+        "emboss", "imprint", "noProof", "snapToGrid", "vanish", "webHidden", "color", "spacing", "w", "kern",
+        "position", "sz", "szCs", "highlight", "u", "effect", "bdr", "shd", "fitText", "vertAlign", "rtl", "cs",
+        "em", "lang", "eastAsianLayout", "specVanish", "oMath", "rPrChange"
+    ]
+
+    let bold: Bool?
+    let italic: Bool?
+    let underline: Bool?
+    let strike: Bool?
+    let color: String??
+    let size: Double??
+    let font: String??
+
+    init(from old: OOXMLEditorTextStyle, to new: OOXMLEditorTextStyle) {
+        bold = old.isBold == new.isBold ? nil : new.isBold
+        italic = old.isItalic == new.isItalic ? nil : new.isItalic
+        underline = old.isUnderlined == new.isUnderlined ? nil : new.isUnderlined
+        strike = old.isStruckThrough == new.isStruckThrough ? nil : new.isStruckThrough
+        color = old.foregroundRGB == new.foregroundRGB ? nil : .some(new.foregroundRGB)
+        size = old.fontSize == new.fontSize ? nil : .some(new.fontSize)
+        font = old.fontName == new.fontName ? nil : .some(new.fontName)
+    }
+
+    var isEmpty: Bool { bold == nil && italic == nil && underline == nil && strike == nil && color == nil && size == nil && font == nil }
+
+    func apply(to run: XMLElement, prefix: String) {
+        guard !isEmpty else { return }
+        let properties = run.ensureChild(qualifiedName: "\(prefix):rPr", beforeOtherChildren: true)
+        func property(_ localName: String) -> XMLElement {
+            let name = "\(prefix):\(localName)"
+            let children = properties.children?.compactMap { $0 as? XMLElement } ?? []
+            if let existing = children.first(where: { $0.name == name }) { return existing }
+            let node = XMLElement(name: name)
+            let rank = Self.propertyOrder.firstIndex(of: localName) ?? Self.propertyOrder.count
+            if let successor = children.first(where: { child in
+                guard let local = child.localElementName,
+                      let otherRank = Self.propertyOrder.firstIndex(of: local) else { return false }
+                return child.name == "\(prefix):\(local)" && otherRank > rank
+            }), let index = properties.indexOfChildIdentical(to: successor) {
+                properties.insertChild(node, at: index)
+            } else {
+                properties.addChild(node)
+            }
+            return node
+        }
+        func set(_ node: XMLElement, _ attribute: String, _ value: String) {
+            let qualified = "\(prefix):\(attribute)"
+            if let existing = node.attribute(forName: qualified) { existing.stringValue = value }
+            else if let attr = XMLNode.attribute(withName: qualified, stringValue: value) as? XMLNode { node.addAttribute(attr) }
+        }
+        func remove(_ node: XMLElement, _ attributes: [String]) {
+            for attribute in attributes { node.removeAttribute(forName: "\(prefix):\(attribute)") }
+        }
+        func removeProperty(_ localName: String) {
+            let name = "\(prefix):\(localName)"
+            for child in properties.children ?? [] where child.name == name { child.detach() }
+        }
+
+        if let bold { set(property("b"), "val", bold ? "1" : "0") }
+        if let italic { set(property("i"), "val", italic ? "1" : "0") }
+        if let strike { set(property("strike"), "val", strike ? "1" : "0") }
+        if let underline { set(property("u"), "val", underline ? "single" : "none") }
+        if let color {
+            if let color {
+                let node = property("color")
+                // Theme attributes supersede the fixed RGB in Word.
+                remove(node, ["themeColor", "themeTint", "themeShade"])
+                set(node, "val", color)
+            } else {
+                removeProperty("color")
+            }
+        }
+        if let size {
+            if let size { set(property("sz"), "val", String(Int((size * 2).rounded()))) }
+            else { removeProperty("sz") }
+        }
+        if let font {
+            let node = property("rFonts")
+            remove(node, ["asciiTheme", "hAnsiTheme"])
+            if let font {
+                set(node, "ascii", font)
+                set(node, "hAnsi", font)
+            } else {
+                remove(node, ["ascii", "hAnsi"])
+                if (node.attributes ?? []).isEmpty { node.detach() }
+            }
+        }
+    }
+}
+
 private extension XMLNode {
     var localElementName: String? {
         localName ?? name?.split(separator: ":").last.map(String.init)
@@ -569,6 +781,20 @@ private extension XMLNode {
 }
 
 private extension XMLElement {
+    /// With nodePreserveAll, Foundation can keep literal spaces in the XML
+    /// serialization while reporting no text node/stringValue. Recover only
+    /// that narrow xml:space case, which can occur after splitting a run.
+    var wordTextPreservingLiteralSpaces: String {
+        let value = stringValue ?? ""
+        guard value.isEmpty, childCount == 0, xmlSpaceIsPreserved else { return value }
+        let serialized = xmlString
+        guard let closing = serialized.range(of: "</", options: .backwards),
+              let openingEnd = serialized[..<closing.lowerBound].lastIndex(of: ">") else { return value }
+        let spaces = serialized[serialized.index(after: openingEnd)..<closing.lowerBound]
+        guard spaces.utf8.allSatisfy({ $0 == 0x20 }) else { return value }
+        return String(spaces)
+    }
+
     var xmlSpaceIsPreserved: Bool {
         attributes?.contains {
             ($0.name == "xml:space" || $0.localName == "space")

@@ -437,6 +437,68 @@ struct OOXMLPackageTests {
         #expect(updated.compatibilityReport(editorText: "Alpha\nBeta\n").mode == .lossless)
     }
 
+    @Test("Widow control follows the default paragraph style only without an explicit pStyle")
+    func widowControlDefaultParagraphStyleCascade() throws {
+        let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let xml = """
+        <w:document xmlns:w="\(w)"><w:body>
+        <w:p><w:r><w:t>Implicit</w:t></w:r></w:p>
+        <w:p><w:pPr><w:widowControl/></w:pPr><w:r><w:t>Direct</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="ExplicitBasedOn"/></w:pPr><w:r><w:t>BasedOn</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="ExplicitPlain"/></w:pPr><w:r><w:t>DocDefault</w:t></w:r></w:p>
+        <w:sectPr/></w:body></w:document>
+        """
+        let styles = """
+        <w:styles xmlns:w="\(w)">
+          <w:docDefaults><w:pPrDefault><w:pPr><w:widowControl/></w:pPr></w:pPrDefault></w:docDefaults>
+          <w:style w:type="paragraph" w:default="true" w:styleId="FirstDefault">
+            <w:pPr><w:widowControl/></w:pPr>
+          </w:style>
+          <w:style w:type="paragraph" w:styleId="WidowOff">
+            <w:pPr><w:widowControl w:val="off"/></w:pPr>
+          </w:style>
+          <w:style w:type="paragraph" w:default="1" w:styleId="LastDefault">
+            <w:basedOn w:val="WidowOff"/><w:pPr><w:keepNext/><w:jc w:val="right"/></w:pPr>
+          </w:style>
+          <w:style w:type="paragraph" w:default="false" w:styleId="ExplicitBasedOn">
+            <w:basedOn w:val="WidowOff"/>
+          </w:style>
+          <w:style w:type="paragraph" w:default="0" w:styleId="ExplicitPlain"/>
+          <w:style w:type="character" w:default="1" w:styleId="CharacterDefault"/>
+        </w:styles>
+        """
+        let source = try OOXMLPackage(data: OOXMLPackage.createArchive(parts: [
+            "word/document.xml": Data(xml.utf8), "word/styles.xml": Data(styles.utf8)
+        ]))
+        let left = NSMutableParagraphStyle()
+        left.alignment = .left
+        let base = NSAttributedString(
+            string: "Implicit\nDirect\nBasedOn\nDocDefault\n", attributes: [.paragraphStyle: left]
+        )
+        let projected = try source.editorProjection(from: base).attributedString
+        let text = projected.string as NSString
+        let starts = ["Implicit", "Direct", "BasedOn", "DocDefault"].map { text.range(of: $0).location }
+        #expect(starts.map {
+            projected.attribute(.ooxmlWidowControl, at: $0, effectiveRange: nil) as? Bool
+        } == [false, true, false, true])
+        // This change detects the effective widow setting only. It must not
+        // change unrelated implicit style formatting or reinterpret keepNext.
+        #expect((projected.attribute(.paragraphStyle, at: starts[0], effectiveRange: nil) as? NSParagraphStyle)?.alignment == .left)
+        #expect(projected.attribute(.ooxmlKeepNext, at: starts[0], effectiveRange: nil) == nil)
+
+        let original = OOXMLEditorSnapshot(attributedString: projected)
+        #expect(try source.applying(original: original, edited: original) == source.originalData)
+        let edited = NSMutableAttributedString(attributedString: projected)
+        edited.replaceCharacters(in: NSRange(location: starts[0], length: 1), with: "i")
+        let updated = try OOXMLPackage(data: source.applying(
+            original: original, edited: OOXMLEditorSnapshot(attributedString: edited)
+        ))
+        #expect(updated.parts["word/styles.xml"] == source.parts["word/styles.xml"])
+        let saved = try #require(updated.parts[OOXMLPackage.mainDocumentPath])
+        let savedXML = try XMLDocument(data: saved, options: [.nodePreserveAll])
+        #expect(try savedXML.nodes(forXPath: "//*[local-name()='p']/*[local-name()='pPr']/*[local-name()='widowControl']").count == 1)
+    }
+
     @Test("Multiple sections retain independent page geometry and force the next TextKit container")
     func multipleSectionPageLayouts() throws {
         let source = try fixtureDOCXMultipleSections(breakType: "nextPage")
@@ -445,7 +507,7 @@ struct OOXMLPackageTests {
 
         #expect(layout.sections.count == 2)
         #expect(layout.sections[0].pageLayout.orientation == .landscape)
-        #expect(layout.sections[0].breakKind == .nextPage)
+        #expect(layout.sections[1].breakKind == .nextPage)
         #expect(layout.sections[1].pageLayout.orientation == .portrait)
         #expect(layout.sections[1].pageLayout.marginLeftPoints == 72)
         #expect(layout.sections[1].pageLayout.resolvedColumns.count == 2)
@@ -493,7 +555,324 @@ struct OOXMLPackageTests {
 
         #expect(projection.attributedString.string == "First section\n\u{000C}Second section\n")
         #expect(OOXMLEditorSnapshot(attributedString: projection.attributedString).text == imported.string)
-        #expect(try package.documentLayout().sections[0].breakKind == .continuous)
+        #expect(try package.documentLayout().sections[1].breakKind == .continuous)
+        let marker = (projection.attributedString.string as NSString).range(of: "\u{000C}").location
+        #expect(projection.attributedString.attribute(.ooxmlSectionBreakKind, at: marker, effectiveRange: nil) as? String == "continuous")
+        #expect(projection.attributedString.attribute(.ooxmlSectionIndex, at: marker, effectiveRange: nil) as? Int == 1)
+    }
+
+    @Test("Section controls follow incoming continuous, parity, and column types")
+    func incomingSectionBoundaries() throws {
+        let sections: [(text: String, kind: String, columns: Int)] = [
+            ("First", "oddPage", 1),
+            ("Same columns", "continuous", 1),
+            ("Two columns", "continuous", 2),
+            ("Even start", "evenPage", 1),
+            ("Odd start", "oddPage", 2),
+            ("Next column", "nextColumn", 2)
+        ]
+        let imported = sections.map(\.text).joined(separator: "\n") + "\n"
+        let package = try generatedSectionPackage(sections)
+        let layout = try package.documentLayout()
+        #expect(layout.sections.map { $0.breakKind.rawValue } == sections.map(\.kind))
+        let projection = try package.editorProjection(from: NSAttributedString(string: imported))
+        let projected = projection.attributedString
+        #expect(projected.string == "First\nSame columns\n\u{000C}Two columns\n\u{000C}Even start\n\u{000C}Odd start\n\u{000C}Next column\n")
+        #expect(OOXMLEditorSnapshot(attributedString: projected).text == imported)
+
+        let nsText = projected.string as NSString
+        for (index, label) in sections.enumerated() {
+            let start = nsText.range(of: label.text).location
+            #expect(projected.attribute(.ooxmlSectionIndex, at: start, effectiveRange: nil) as? Int == index)
+            if index >= 2 {
+                #expect(nsText.character(at: start - 1) == 0x000C)
+                #expect(projected.attribute(.ooxmlSyntheticSectionBreak, at: start - 1, effectiveRange: nil) as? Bool == true)
+                #expect(projected.attribute(.ooxmlSectionBreakKind, at: start - 1, effectiveRange: nil) as? String == label.kind)
+                #expect(projected.attribute(.ooxmlSectionIndex, at: start - 1, effectiveRange: nil) as? Int == index)
+            }
+        }
+        let untouched = OOXMLEditorSnapshot(attributedString: projected)
+        #expect(try package.applying(original: untouched, edited: untouched) == package.originalData)
+    }
+
+    @Test("An incoming nextColumn advances TextKit into the second container")
+    func incomingNextColumnFlowsToNextTextContainer() throws {
+        let package = try generatedSectionPackage([
+            ("Start", "nextPage", 2), ("Continue", "nextColumn", 2)
+        ])
+        let imported = NSAttributedString(string: "Start\nContinue\n", attributes: [.font: NSFont.systemFont(ofSize: 12)])
+        let projected = try package.editorProjection(from: imported).attributedString
+        let storage = NSTextStorage(attributedString: projected)
+        let manager = NSLayoutManager()
+        storage.addLayoutManager(manager)
+        let columns = (0..<2).map { _ in NSTextContainer(size: NSSize(width: 223, height: 714)) }
+        columns.forEach { manager.addTextContainer($0); manager.ensureLayout(for: $0) }
+        let first = manager.characterRange(forGlyphRange: manager.glyphRange(for: columns[0]), actualGlyphRange: nil)
+        let second = manager.characterRange(forGlyphRange: manager.glyphRange(for: columns[1]), actualGlyphRange: nil)
+        #expect((projected.string as NSString).substring(with: first) == "Start\n\u{000C}")
+        #expect((projected.string as NSString).substring(with: second) == "Continue\n")
+    }
+
+    private func generatedSectionPackage(_ sections: [(text: String, kind: String, columns: Int)]) throws -> OOXMLPackage {
+        let properties = sections.map {
+            """
+            <w:sectPr><w:type w:val="\($0.kind)"/><w:pgSz w:w="11906" w:h="16838"/>
+            <w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080"/>
+            <w:cols w:num="\($0.columns)" w:space="720"/></w:sectPr>
+            """
+        }
+        let paragraphs = sections.indices.map { index in
+            let paragraphProperties = index == sections.count - 1 ? "" : "<w:pPr>\(properties[index])</w:pPr>"
+            return "<w:p>\(paragraphProperties)<w:r><w:t>\(sections[index].text)</w:t></w:r></w:p>"
+        }
+        let xml = """
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:body>\(paragraphs.joined())\(properties.last ?? "")</w:body>
+        </w:document>
+        """
+        return try OOXMLPackage(data: OOXMLPackage.createArchive(parts: ["word/document.xml": Data(xml.utf8)]))
+    }
+
+    @Test("Page-break-before starts a page without duplicating explicit or section breaks")
+    func pageBreakBeforeDeduplicatesAndSurvivesSaving() throws {
+        let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let xml = """
+        <w:document xmlns:w="\(w)"><w:body>
+        <w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>First</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="Forced"/><w:pageBreakBefore w:val="0"/></w:pPr><w:r><w:t>Disabled</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="Forced"/></w:pPr><w:r><w:t>Inherited</w:t></w:r></w:p>
+        <w:p><w:r><w:t>End</w:t><w:br w:type="page"/></w:r></w:p>
+        <w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>Already ended</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:br w:type="page"/><w:t>Already started</w:t></w:r></w:p>
+        <w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:t>Section end</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>Even</w:t></w:r></w:p>
+        <w:sectPr><w:type w:val="evenPage"/><w:cols w:num="2"/></w:sectPr>
+        </w:body></w:document>
+        """
+        let styles = """
+        <w:styles xmlns:w="\(w)"><w:style w:type="paragraph" w:styleId="Forced">
+        <w:pPr><w:pageBreakBefore/></w:pPr></w:style></w:styles>
+        """
+        let package = try OOXMLPackage(data: OOXMLPackage.createArchive(parts: [
+            "word/document.xml": Data(xml.utf8), "word/styles.xml": Data(styles.utf8)
+        ]))
+        let imported = "First\nDisabled\nInherited\nEnd\u{000C}\nAlready ended\n\u{000C}Already started\nSection end\nEven\n"
+        let projected = try package.editorProjection(from: NSAttributedString(string: imported)).attributedString
+        #expect(projected.string == "First\nDisabled\n\u{000C}Inherited\nEnd\u{000C}\nAlready ended\n\u{000C}Already started\nSection end\n\u{000C}Even\n")
+        let controls = (0..<projected.length).filter { (projected.string as NSString).character(at: $0) == 0x000C }
+        #expect(controls.map { projected.attribute(.ooxmlSectionBreakKind, at: $0, effectiveRange: nil) as? String }
+            == ["nextPage", "nextPage", "nextPage", "evenPage"])
+        #expect(controls.map { projected.attribute(.ooxmlSyntheticSectionBreak, at: $0, effectiveRange: nil) as? Bool ?? false }
+            == [true, false, false, true])
+        let original = OOXMLEditorSnapshot(attributedString: projected)
+        #expect(original.text == imported)
+        let edited = NSMutableAttributedString(attributedString: projected)
+        edited.replaceCharacters(in: NSRange(location: 0, length: 1), with: "f")
+        let saved = try OOXMLPackage(data: package.applying(
+            original: original, edited: OOXMLEditorSnapshot(attributedString: edited)
+        ))
+        let savedXML = try #require(saved.parts[OOXMLPackage.mainDocumentPath])
+        let document = try XMLDocument(data: savedXML, options: [.nodePreserveAll])
+        #expect(try document.nodes(forXPath: "//*[local-name()='br' and @*[local-name()='type']='page']").count == 2)
+        #expect(try document.nodes(forXPath: "//*[local-name()='pageBreakBefore']").count == 5)
+    }
+
+    @Test("Page-break-before flows to a fresh one-column TextKit page")
+    func pageBreakBeforeMovesToNextTextContainer() throws {
+        let xml = """
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+        <w:p><w:r><w:t>Before</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>After</w:t></w:r></w:p>
+        <w:sectPr/></w:body></w:document>
+        """
+        let package = try OOXMLPackage(data: OOXMLPackage.createArchive(parts: ["word/document.xml": Data(xml.utf8)]))
+        let base = NSAttributedString(string: "Before\nAfter\n", attributes: [.font: NSFont.systemFont(ofSize: 12)])
+        let projected = try package.editorProjection(from: base).attributedString
+        let storage = NSTextStorage(attributedString: projected)
+        let manager = NSLayoutManager()
+        storage.addLayoutManager(manager)
+        let containers = (0..<2).map { _ in NSTextContainer(size: NSSize(width: 350, height: 650)) }
+        containers.forEach { manager.addTextContainer($0); manager.ensureLayout(for: $0) }
+        let first = manager.characterRange(forGlyphRange: manager.glyphRange(for: containers[0]), actualGlyphRange: nil)
+        let second = manager.characterRange(forGlyphRange: manager.glyphRange(for: containers[1]), actualGlyphRange: nil)
+        #expect((projected.string as NSString).substring(with: first) == "Before\n\u{000C}")
+        #expect((projected.string as NSString).substring(with: second) == "After\n")
+    }
+
+    @Test("A paragraph page break shifts an inline image marker without cloning its attachment")
+    func pageBreakBeforePreservesImageLocation() throws {
+        let source = try OOXMLPackage(data: fixtureDOCXWithImages(includeRightAlignedInline: true))
+        let main = String(decoding: try #require(source.parts[OOXMLPackage.mainDocumentPath]), as: UTF8.self)
+        let modified = main.replacingOccurrences(
+            of: "<w:pPr><w:jc w:val=\"right\"/></w:pPr>",
+            with: "<w:pPr><w:pageBreakBefore/><w:jc w:val=\"right\"/></w:pPr>"
+        )
+        let data = try source.dataByUpdatingParts(updating: [OOXMLPackage.mainDocumentPath: Data(modified.utf8)])
+        let imported = try NSAttributedString(
+            data: data, options: [.documentType: NSAttributedString.DocumentType.officeOpenXML], documentAttributes: nil
+        )
+        let package = try OOXMLPackage(data: data)
+        let projection = try package.editorProjection(from: imported)
+        let image = try #require(projection.images.first { $0.name == "Right aligned image" })
+        let position = try #require(image.editorUTF16Location)
+        #expect(position > 0)
+        #expect((projection.attributedString.string as NSString).character(at: position) == 0xFFFC)
+        #expect((projection.attributedString.string as NSString).character(at: position - 1) == 0x000C)
+        #expect(projection.attributedString.attribute(.ooxmlDrawingID, at: position, effectiveRange: nil) as? String == image.id)
+        #expect(projection.attributedString.attribute(.ooxmlDrawingID, at: position - 1, effectiveRange: nil) == nil)
+        #expect(projection.attributedString.attribute(.attachment, at: position - 1, effectiveRange: nil) == nil)
+        let snapshot = OOXMLEditorSnapshot(attributedString: projection.attributedString)
+        #expect(!snapshot.text.contains("\u{000C}"))
+        #expect(try package.applying(original: snapshot, edited: snapshot) == data)
+    }
+
+    @Test("Table row flags read on, off, and empty values; only leading marked rows repeat")
+    func tableRowFlagsAndLeadingHeaderPrefix() throws {
+        let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let tables: [[(header: String?, split: String?)]] = [
+            [("", ""), ("on", "on"), ("off", "off"), ("on", nil)],
+            [("off", "on"), ("on", "off")],
+            [("on", "off"), ("off", "on"), ("on", nil)],
+            [(nil, nil)]
+        ]
+        let rows = tables.enumerated().map { tableIndex, flags in
+            flags.enumerated().map { rowIndex, flags in
+                let header = optionalTableFlag("tblHeader", value: flags.header)
+                let split = optionalTableFlag("cantSplit", value: flags.split)
+                return """
+                <w:tr><w:trPr>\(split)\(header)</w:trPr>
+                <w:tc><w:p><w:r><w:t>T\(tableIndex)-R\(rowIndex)</w:t></w:r></w:p></w:tc></w:tr>
+                """
+            }.joined()
+        }
+        let xml = """
+        <w:document xmlns:w="\(w)"><w:body><w:p><w:r><w:t>Intro</w:t></w:r></w:p>
+        \(rows.map { "<w:tbl><w:tblGrid><w:gridCol w:w=\"9000\"/></w:tblGrid>\($0)</w:tbl>" }.joined())
+        <w:sectPr/></w:body></w:document>
+        """
+        let package = try rowFlagPackage(xml: xml)
+        let catalog = try package.tableCatalog()
+        #expect(catalog.tables.map(\.repeatingHeaderRowCount) == [2, 0, 1, 0])
+        #expect(catalog.tables.map { $0.rows.map(\.repeatsAsHeader) } == [[true, true, false, true], [false, true], [true, false, true], [false]])
+        #expect(catalog.tables.map { $0.rows.map(\.preventsPageBreak) } == [[true, true, false, false], [true, false], [false, true, false], [false]])
+        #expect(catalog.tables[0].rows.map(\.index) == [0, 1, 2, 3])
+    }
+
+    @Test("Editing text outside the table preserves direct and inherited-source row flag XML")
+    func tableRowFlagsPreservedAfterSave() throws {
+        let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let xml = """
+        <w:document xmlns:w="\(w)"><w:body>
+        <w:p><w:r><w:t>Intro</w:t></w:r></w:p>
+        <w:tbl><w:tblPr><w:tblStyle w:val="Custom"/></w:tblPr><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid>
+        <w:tr><w:trPr><w:cantSplit/><w:tblHeader w:val="on"/></w:trPr><w:tc><w:p><w:r><w:t>Header</w:t></w:r></w:p></w:tc></w:tr>
+        <w:tr><w:trPr><w:cantSplit w:val="off"/><w:tblHeader w:val="off"/></w:trPr><w:tc><w:p><w:r><w:t>Body</w:t></w:r></w:p></w:tc></w:tr>
+        <w:tr><w:tc><w:p><w:r><w:t>Final</w:t></w:r></w:p></w:tc></w:tr>
+        </w:tbl><w:sectPr/></w:body></w:document>
+        """
+        let styles = """
+        <w:styles xmlns:w="\(w)"><w:style w:type="table" w:styleId="Custom">
+        <w:trPr><w:cantSplit w:val="on"/></w:trPr>
+        <w:tblStylePr w:type="firstRow"><w:trPr><w:tblHeader/></w:trPr></w:tblStylePr>
+        </w:style></w:styles>
+        """
+        let package = try rowFlagPackage(xml: xml, styles: styles)
+        let imported = NSAttributedString(string: "Intro\nHeader\nBody\nFinal\n")
+        let projection = try package.editorProjection(from: imported).attributedString
+        let original = OOXMLEditorSnapshot(attributedString: projection)
+        #expect(try package.applying(original: original, edited: original) == package.originalData)
+        let edited = NSMutableAttributedString(attributedString: projection)
+        edited.replaceCharacters(in: NSRange(location: 0, length: 5), with: "New introduction")
+        let updated = try OOXMLPackage(data: package.applying(original: original, edited: OOXMLEditorSnapshot(attributedString: edited)))
+        let xmlAfter = try #require(updated.parts[OOXMLPackage.mainDocumentPath])
+        let parsed = try XMLDocument(data: xmlAfter, options: [.nodePreserveAll])
+        let flags = try parsed.nodes(forXPath: "//*[local-name()='trPr']/*").compactMap { $0 as? XMLElement }
+        #expect(flags.compactMap(\.localName) == ["cantSplit", "tblHeader", "cantSplit", "tblHeader"])
+        #expect(flags.map { $0.attribute(forLocalName: "val", uri: w)?.stringValue } == [nil, "on", "off", "off"])
+        #expect(try parsed.nodes(forXPath: "//*[local-name()='tr']").count == 3)
+        #expect(parsed.rootElement()?.stringValue?.contains("New introduction") == true)
+        #expect(updated.parts.filter { $0.key != OOXMLPackage.mainDocumentPath }
+            == package.parts.filter { $0.key != OOXMLPackage.mainDocumentPath })
+        let table = try #require(try updated.tableCatalog().tables.first)
+        #expect(table.repeatingHeaderRowCount == 1)
+        #expect(table.rows.map(\.preventsPageBreak) == [true, false, false])
+    }
+
+    @Test("Legacy lexical table toggles are tolerated without rewriting them")
+    func tableRowFlagsLegacyRead() throws {
+        let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let rows = ["1", "true", "0", "false"].enumerated().map { index, value in
+            """
+            <w:tr><w:trPr><w:cantSplit w:val="\(value)"/><w:tblHeader w:val="\(value)"/></w:trPr>
+            <w:tc><w:p><w:r><w:t>Row \(index)</w:t></w:r></w:p></w:tc></w:tr>
+            """
+        }.joined()
+        let package = try rowFlagPackage(xml: """
+        <w:document xmlns:w="\(w)"><w:body><w:tbl><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid>
+        \(rows)</w:tbl><w:sectPr/></w:body></w:document>
+        """)
+        let table = try #require(try package.tableCatalog().tables.first)
+        #expect(table.repeatingHeaderRowCount == 2)
+        #expect(table.rows.map(\.repeatsAsHeader) == [true, true, false, false])
+        #expect(table.rows.map(\.preventsPageBreak) == [true, true, false, false])
+    }
+
+    @Test("Nested Word tables are flagged only on their outer table and survive text saves")
+    func tableCatalogDistinguishesNestedAndSiblingTables() throws {
+        let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let xml = """
+        <w:document xmlns:w="\(w)" xmlns:q="\(w)"><w:body>
+        <w:p><w:r><w:t>Intro</w:t></w:r></w:p>
+        <w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid>
+        <w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc>
+        <w:p><w:r><w:t>Outer</w:t></w:r></w:p>
+        <q:tbl><q:tblPr/><q:tblGrid><q:gridCol q:w="4000"/></q:tblGrid>
+        <q:tr><q:tc><q:p><q:r><q:t>Inner</q:t></q:r></q:p></q:tc></q:tr>
+        </q:tbl><w:p><w:r><w:t>Outer tail</w:t></w:r></w:p>
+        </w:tc></w:tr>
+        <w:tr><w:tc><w:p><w:r><w:t>Body</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+        <w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid>
+        <w:tr><w:tc><w:p><w:r><w:t>Sibling</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+        <w:sectPr/></w:body></w:document>
+        """
+        let package = try rowFlagPackage(xml: xml)
+        let catalog = try package.tableCatalog()
+        #expect(catalog.tables.map(\.containsNestedTables) == [true, false])
+        #expect(catalog.tables.map(\.repeatingHeaderRowCount) == [1, 0])
+        #expect(!OOXMLTableDescriptor(id: "created", columnWidthsPoints: [], rowCount: 0, cells: []).containsNestedTables)
+
+        let projected = try package.editorProjection(from: NSAttributedString(
+            string: "Intro\nOuter\nInner\nOuter tail\nBody\nSibling\n"
+        )).attributedString
+        let original = OOXMLEditorSnapshot(attributedString: projected)
+        #expect(try package.applying(original: original, edited: original) == package.originalData)
+        let edited = NSMutableAttributedString(attributedString: projected)
+        edited.replaceCharacters(in: NSRange(location: 0, length: 5), with: "Start")
+        let updated = try OOXMLPackage(data: package.applying(
+            original: original, edited: OOXMLEditorSnapshot(attributedString: edited)
+        ))
+        #expect(try updated.tableCatalog() == catalog)
+
+        let before = try XMLDocument(xmlString: xml, options: [.nodePreserveAll])
+        let after = try XMLDocument(
+            data: #require(updated.parts[OOXMLPackage.mainDocumentPath]), options: [.nodePreserveAll]
+        )
+        let tablePath = "//*[local-name()='body']/*[local-name()='tbl']"
+        #expect(try before.nodes(forXPath: tablePath).map(\.xmlString) == after.nodes(forXPath: tablePath).map(\.xmlString))
+        #expect(after.rootElement()?.stringValue?.hasPrefix("Start") == true)
+        #expect(updated.parts.filter { $0.key != OOXMLPackage.mainDocumentPath }
+            == package.parts.filter { $0.key != OOXMLPackage.mainDocumentPath })
+    }
+
+    private func optionalTableFlag(_ name: String, value: String?) -> String {
+        guard let value else { return "" }
+        return value.isEmpty ? "<w:\(name)/>" : "<w:\(name) w:val=\"\(value)\"/>"
+    }
+
+    private func rowFlagPackage(xml: String, styles: String? = nil) throws -> OOXMLPackage {
+        var parts = ["word/document.xml": Data(xml.utf8), "customXml/synthetic.xml": Data("<marker>test</marker>".utf8)]
+        if let styles { parts["word/styles.xml"] = Data(styles.utf8) }
+        return try OOXMLPackage(data: OOXMLPackage.createArchive(parts: parts))
     }
 
     @Test("Header text is resolved through the section relationship")
@@ -1378,9 +1757,9 @@ struct OOXMLPackageTests {
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
           <w:body>
-            <w:p><w:pPr><w:sectPr><w:type w:val="\(breakType)"/><w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/><w:pgMar w:left="1440" w:right="720" w:top="720" w:bottom="720"/></w:sectPr></w:pPr><w:r><w:t>First section</w:t></w:r></w:p>
+            <w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/><w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/><w:pgMar w:left="1440" w:right="720" w:top="720" w:bottom="720"/></w:sectPr></w:pPr><w:r><w:t>First section</w:t></w:r></w:p>
             <w:p><w:r><w:t>Second section</w:t></w:r></w:p>
-            <w:sectPr><w:pgSz w:w="11900" w:h="16840"/><w:pgMar w:left="1440" w:right="1440" w:top="1440" w:bottom="1440"/><w:cols w:equalWidth="0"><w:col w:w="3000" w:space="360"/><w:col w:w="5000"/></w:cols></w:sectPr>
+            <w:sectPr><w:type w:val="\(breakType)"/><w:pgSz w:w="11900" w:h="16840"/><w:pgMar w:left="1440" w:right="1440" w:top="1440" w:bottom="1440"/><w:cols w:equalWidth="0"><w:col w:w="3000" w:space="360"/><w:col w:w="5000"/></w:cols></w:sectPr>
           </w:body>
         </w:document>
         """

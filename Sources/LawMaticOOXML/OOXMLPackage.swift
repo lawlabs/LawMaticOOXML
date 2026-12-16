@@ -190,14 +190,14 @@ public struct OOXMLPackage: @unchecked Sendable {
         }
 
 
-        let sectionBreakLocations = OOXMLSectionProjection.insertPageBreakControls(
+        let syntheticPageBreakLocations = OOXMLSectionProjection.insertPageBreakControls(
             documentLayout,
             into: mutable
         )
-        if !sectionBreakLocations.isEmpty {
+        if !syntheticPageBreakLocations.isEmpty {
             for index in images.indices {
                 guard let location = images[index].editorUTF16Location else { continue }
-                let shift = sectionBreakLocations.filter { $0 <= location }.count
+                let shift = syntheticPageBreakLocations.filter { $0 <= location }.count
                 if shift > 0 { images[index] = images[index].withEditorLocation(location + shift) }
             }
         }
