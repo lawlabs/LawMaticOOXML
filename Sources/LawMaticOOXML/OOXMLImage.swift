@@ -4,6 +4,7 @@ import Foundation
 
 public extension NSAttributedString.Key {
     static let ooxmlDrawingID = NSAttributedString.Key("com.lawmatic.ooxml.drawing-id")
+    static let ooxmlFloatingAnchor = NSAttributedString.Key("com.lawmatic.ooxml.floating-anchor")
 }
 
 public struct OOXMLImageAxisPosition: Equatable, Sendable {
@@ -58,6 +59,20 @@ public struct OOXMLImageDescriptor: Identifiable, Equatable, @unchecked Sendable
     public let isBehindText: Bool
     public let name: String?
     public let alternativeText: String?
+    public let floatingImport: OOXMLFloatingImport?
+    public let canEditPagePosition: Bool
+    public let crop: OOXMLPictureCrop?
+    public let hasUnsupportedInlineCrop: Bool
+
+    public var canEditCrop: Bool { crop != nil }
+
+    var editorInlineImage: NSImage? {
+        if hasUnsupportedInlineCrop { return nil }
+        guard let crop, crop != .zero else { return image }
+        guard let imageData, let source = OOXMLPictureCrop.raster(from: imageData),
+              let cropped = crop.croppedRaster(source) else { return nil }
+        return NSImage(cgImage: cropped, size: NSSize(width: widthPoints, height: heightPoints))
+    }
 
     public var image: NSImage? {
         imageData.flatMap(NSImage.init(data:))
@@ -86,7 +101,11 @@ public struct OOXMLImageDescriptor: Identifiable, Equatable, @unchecked Sendable
             distanceLeftPoints: distanceLeftPoints,
             isBehindText: isBehindText,
             name: name,
-            alternativeText: alternativeText
+            alternativeText: alternativeText,
+            floatingImport: floatingImport,
+            canEditPagePosition: canEditPagePosition,
+            crop: crop,
+            hasUnsupportedInlineCrop: hasUnsupportedInlineCrop
         )
     }
 }
@@ -128,7 +147,7 @@ enum OOXMLImageCatalog {
                     if element.lmFirstAncestor(localName: "pPr") != nil { continue }
                     if element.lmLocalName == "t" {
                         if element.lmFirstAncestor(localName: "drawing") != nil { continue }
-                        textOffset += ((element.stringValue ?? "") as NSString).length
+                        textOffset += (OOXMLDocumentXML.literalWordText(in: element) as NSString).length
                         continue
                     }
                     if let localName = element.lmLocalName,
@@ -177,6 +196,7 @@ enum OOXMLImageCatalog {
     private struct Relationship {
         let target: String
         let isExternal: Bool
+        let type: String?
     }
 
     private static func relationshipMap(
@@ -192,14 +212,23 @@ enum OOXMLImageCatalog {
 
         let document = try XMLDocument(data: data, options: [.nodePreserveAll])
         let nodes = try document.nodes(forXPath: "//*[local-name()='Relationship']")
+        let opc = "http://schemas.openxmlformats.org/package/2006/relationships"
+        guard document.rootElement()?.uri == opc else { return [:] }
         var result: [String: Relationship] = [:]
+        var ambiguous = Set<String>()
         for node in nodes {
-            guard let element = node as? XMLElement,
+            guard let element = node as? XMLElement, element.uri == opc,
                   let identifier = element.attributeValue(localName: "Id"),
                   let target = element.attributeValue(localName: "Target") else { continue }
+            if ambiguous.contains(identifier) { continue }
+            if result.removeValue(forKey: identifier) != nil {
+                ambiguous.insert(identifier)
+                continue
+            }
             result[identifier] = Relationship(
                 target: target,
-                isExternal: element.attributeValue(localName: "TargetMode") == "External"
+                isExternal: element.attributeValue(localName: "TargetMode") == "External",
+                type: element.attributeValue(localName: "Type")
             )
         }
         return result
@@ -214,17 +243,18 @@ enum OOXMLImageCatalog {
         textOffset: Int,
         ordinal: Int
     ) throws -> OOXMLImageDescriptor? {
-        guard let blip = try drawing.nodes(forXPath: ".//*[local-name()='blip']").first as? XMLElement,
+        guard let blip = drawing.lmImageDescendants(named: "blip").first,
               let relationshipID = blip.attributeValue(localName: "embed")
                 ?? blip.attributeValue(localName: "link") else { return nil }
 
-        let inline = try drawing.nodes(forXPath: ".//*[local-name()='inline']").first as? XMLElement
-        let anchor = try drawing.nodes(forXPath: ".//*[local-name()='anchor']").first as? XMLElement
+        let inline = drawing.lmImageChildren.first { $0.lmLocalName == "inline" }
+        let anchor = drawing.lmImageChildren.first { $0.lmLocalName == "anchor" }
         guard inline != nil || anchor != nil else { return nil }
         let container = inline ?? anchor!
 
-        let extent = try container.nodes(forXPath: "./*[local-name()='extent']").first as? XMLElement
-        let transformExtent = try drawing.nodes(forXPath: ".//*[local-name()='xfrm']/*[local-name()='ext']").first as? XMLElement
+        let extent = container.lmImageChildren.first { $0.lmLocalName == "extent" }
+        let transformExtent = container.lmImageDescendants(named: "xfrm")
+            .lazy.compactMap { $0.lmImageChildren.first { $0.lmLocalName == "ext" } }.first
         let widthEMU = Double(extent?.attributeValue(localName: "cx") ?? "")
             ?? Double(transformExtent?.attributeValue(localName: "cx") ?? "")
             ?? 1_270_000
@@ -250,10 +280,32 @@ enum OOXMLImageCatalog {
             placement = inline != nil ? .inline : .floating
         }
 
-        let docProperties = try container.nodes(forXPath: "./*[local-name()='docPr']").first as? XMLElement
+        let docProperties = container.lmImageChildren.first { $0.lmLocalName == "docPr" }
         let docID = docProperties?.attributeValue(localName: "id") ?? String(ordinal + 1)
         let stableID = "\(sourcePath)#\(docID)#\(relationshipID)"
 
+        let floating = anchor.map {
+            OOXMLFloatingPictureReader.classify(anchor: $0, drawing: drawing, sourcePart: sourcePath,
+                                                mediaData: mediaData, relationshipType: relationship?.type)
+        }
+        let canEditPosition = OOXMLFloatingPictureReader.canEditPagePosition(
+            inline: inline, anchor: anchor, drawing: drawing, sourcePart: sourcePath,
+            mediaData: mediaData, relationshipType: relationship?.type, floating: floating
+        )
+        var crop: OOXMLPictureCrop?
+        var unsupportedInlineCrop = false
+        if let inline, placement == .inline, let fill = OOXMLPictureCrop.fill(in: inline) {
+            let read = OOXMLPictureCrop.read(from: fill)
+            if let read, canEditPosition || OOXMLFloatingPictureReader.canEditPagePosition(
+                inline: inline, anchor: nil, drawing: drawing, sourcePart: sourcePath,
+                mediaData: mediaData, relationshipType: relationship?.type, floating: nil, permitsInlineCrop: true
+            ) {
+                crop = read
+            }
+            unsupportedInlineCrop = crop == nil && (fill.children ?? []).contains {
+                ($0 as? XMLElement)?.localName == "srcRect"
+            } && read != .zero
+        }
         return OOXMLImageDescriptor(
             id: stableID,
             sourcePartPath: sourcePath,
@@ -267,25 +319,27 @@ enum OOXMLImageCatalog {
             editorUTF16Location: nil,
             widthPoints: widthEMU / emuPerPoint,
             heightPoints: heightEMU / emuPerPoint,
-            horizontalPosition: try axisPosition(name: "positionH", in: container),
-            verticalPosition: try axisPosition(name: "positionV", in: container),
-            wrapMode: try wrapMode(in: container),
+            horizontalPosition: axisPosition(name: "positionH", in: container),
+            verticalPosition: axisPosition(name: "positionV", in: container),
+            wrapMode: wrapMode(in: container),
             distanceTopPoints: emuAttribute("distT", element: container),
             distanceRightPoints: emuAttribute("distR", element: container),
             distanceBottomPoints: emuAttribute("distB", element: container),
             distanceLeftPoints: emuAttribute("distL", element: container),
-            isBehindText: container.attributeValue(localName: "behindDoc") == "1",
+            isBehindText: ["1", "true", "on"].contains(container.attributeValue(localName: "behindDoc") ?? ""),
             name: docProperties?.attributeValue(localName: "name"),
-            alternativeText: docProperties?.attributeValue(localName: "descr")
+            alternativeText: docProperties?.attributeValue(localName: "descr"),
+            floatingImport: floating,
+            canEditPagePosition: canEditPosition,
+            crop: crop,
+            hasUnsupportedInlineCrop: unsupportedInlineCrop
         )
     }
 
-    private static func axisPosition(name: String, in container: XMLElement) throws -> OOXMLImageAxisPosition? {
-        guard let element = try container.nodes(forXPath: "./*[local-name()='\(name)']").first as? XMLElement else {
-            return nil
-        }
-        let offsetText = (try element.nodes(forXPath: "./*[local-name()='posOffset']").first)?.stringValue
-        let alignment = (try element.nodes(forXPath: "./*[local-name()='align']").first)?.stringValue
+    private static func axisPosition(name: String, in container: XMLElement) -> OOXMLImageAxisPosition? {
+        guard let element = container.lmImageChildren.first(where: { $0.lmLocalName == name }) else { return nil }
+        let offsetText = element.lmImageChildren.first { $0.lmLocalName == "posOffset" }?.stringValue
+        let alignment = element.lmImageChildren.first { $0.lmLocalName == "align" }?.stringValue
         return OOXMLImageAxisPosition(
             relativeFrom: element.attributeValue(localName: "relativeFrom") ?? "paragraph",
             offsetPoints: Double(offsetText ?? "").map { $0 / emuPerPoint },
@@ -293,8 +347,8 @@ enum OOXMLImageCatalog {
         )
     }
 
-    private static func wrapMode(in container: XMLElement) throws -> OOXMLImageDescriptor.WrapMode {
-        let names = try container.nodes(forXPath: "./*").compactMap { $0.lmLocalName }
+    private static func wrapMode(in container: XMLElement) -> OOXMLImageDescriptor.WrapMode {
+        let names = container.lmImageChildren.compactMap(\.lmLocalName)
         if names.contains("wrapSquare") { return .square }
         if names.contains("wrapTight") { return .tight }
         if names.contains("wrapThrough") { return .through }
@@ -306,16 +360,24 @@ enum OOXMLImageCatalog {
         (Double(element.attributeValue(localName: name) ?? "") ?? 0) / emuPerPoint
     }
 
-    private static func resolvedPath(target: String, relativeTo sourcePath: String) -> String {
-        let directory = (sourcePath as NSString).deletingLastPathComponent
-        let combined = (directory as NSString).appendingPathComponent(target)
-        let components = combined.split(separator: "/")
-        var normalized: [Substring] = []
-        for component in components {
-            if component == ".." { _ = normalized.popLast() }
-            else if component != "." { normalized.append(component) }
+    private static func resolvedPath(target: String, relativeTo sourcePath: String) -> String? {
+        guard !target.hasPrefix("//"), !target.contains(":"), !target.contains("?"), !target.contains("#"),
+              let decoded = target.removingPercentEncoding, !decoded.hasPrefix("//"),
+              !decoded.contains("\\"), !decoded.contains(":"), !decoded.contains("?"), !decoded.contains("#") else {
+            return nil
         }
-        return normalized.joined(separator: "/")
+        let directory = (sourcePath as NSString).deletingLastPathComponent
+        let combined = decoded.hasPrefix("/") ? decoded : directory + "/" + decoded
+        var normalized: [Substring] = []
+        for component in combined.split(separator: "/") {
+            if component == ".." {
+                guard !normalized.isEmpty else { return nil }
+                normalized.removeLast()
+            } else if component != "." {
+                normalized.append(component)
+            }
+        }
+        return normalized.isEmpty ? nil : normalized.joined(separator: "/")
     }
 }
 
@@ -336,6 +398,14 @@ private extension XMLNode {
 }
 
 private extension XMLElement {
+    var lmImageChildren: [XMLElement] { (children ?? []).compactMap { $0 as? XMLElement } }
+
+    func lmImageDescendants(named name: String) -> [XMLElement] {
+        lmImageChildren.flatMap { child in
+            (child.lmLocalName == name ? [child] : []) + child.lmImageDescendants(named: name)
+        }
+    }
+
     func attributeValue(localName: String) -> String? {
         attributes?.first {
             ($0.localName ?? $0.name?.split(separator: ":").last.map(String.init)) == localName

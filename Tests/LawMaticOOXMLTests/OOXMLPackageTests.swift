@@ -758,6 +758,130 @@ struct OOXMLPackageTests {
         #expect(catalog.tables[0].rows.map(\.index) == [0, 1, 2, 3])
     }
 
+    private func insertionHeaderFixture(_ headerFlags: [String?]) throws -> OOXMLPackage {
+        let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let rows = headerFlags.enumerated().map { index, flag in
+            """
+            <w:tr><w:trPr>\(optionalTableFlag("tblHeader", value: flag))</w:trPr>
+            <w:tc><w:p><w:r><w:t>row-\(index + 1)-a</w:t></w:r></w:p></w:tc>
+            <w:tc><w:p><w:r><w:t>row-\(index + 1)-b</w:t></w:r></w:p></w:tc></w:tr>
+            """
+        }.joined()
+        return try rowFlagPackage(xml: """
+        <w:document xmlns:w="\(w)"><w:body>
+        <w:p><w:r><w:t>Before table</w:t></w:r></w:p>
+        <w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2500"/><w:gridCol w:w="6500"/></w:tblGrid>
+        \(rows)</w:tbl><w:p><w:r><w:t>After table</w:t></w:r></w:p>
+        <w:sectPr/></w:body></w:document>
+        """)
+    }
+
+    private func lexicalHeaderFlags(_ main: Data) throws -> [String] {
+        let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let doc = try XMLDocument(data: main, options: [.nodeLoadExternalEntitiesNever])
+        return try doc.nodes(forXPath: "//*[local-name()='body']/*[local-name()='tbl']/*[local-name()='tr']")
+            .compactMap { $0 as? XMLElement }
+            .map { row in
+                guard let flag = row.elements(forLocalName: "trPr", uri: w).first?
+                    .elements(forLocalName: "tblHeader", uri: w).first else { return "absent" }
+                return flag.attribute(forLocalName: "val", uri: w)?.stringValue ?? "bare"
+            }
+    }
+
+    @Test("Word extends the repeating prefix when inserting above or below a repeating header")
+    func rowInsertedInsideRepeatingHeaders() throws {
+        let original = try insertionHeaderFixture(["", "on", "off", "on"])
+        let tableID = try #require(original.tableCatalog().tables.first?.id)
+        let before = try #require(original.parts[OOXMLPackage.mainDocumentPath])
+        let beforeText = try OOXMLDocumentXML(data: before).paragraphTexts
+        let beforeFlags = try lexicalHeaderFlags(before)
+        #expect(beforeFlags == ["bare", "on", "off", "on"])
+        let examples: [(row: Int, edit: OOXMLTableStructureEdit, insertion: Int)] = [
+            (0, .insertRowBefore, 0), (0, .insertRowAfter, 1),
+            (1, .insertRowBefore, 1), (1, .insertRowAfter, 2)
+        ]
+        for item in examples {
+            let data = try original.editingTableStructure(
+                tableID: tableID, row: item.row, column: 0, edit: item.edit
+            )
+            let updated = try OOXMLPackage(data: data)
+            let table = try #require(updated.tableCatalog().tables.first)
+            #expect(table.rows.map(\.repeatsAsHeader) == [true, true, true, false, true])
+            #expect(table.repeatingHeaderRowCount == 3)
+            #expect(table.rowCount == 5)
+            #expect(table.cells.count == 10)
+            #expect(updated.parts.filter { $0.key != OOXMLPackage.mainDocumentPath }
+                == original.parts.filter { $0.key != OOXMLPackage.mainDocumentPath })
+            let after = try #require(updated.parts[OOXMLPackage.mainDocumentPath])
+            var expectedFlags = beforeFlags
+            expectedFlags.insert(beforeFlags[item.row], at: item.insertion)
+            #expect(try lexicalHeaderFlags(after) == expectedFlags)
+            var expected = beforeText
+            expected.insert(contentsOf: ["", ""], at: 1 + 2 * item.insertion)
+            #expect(try OOXMLDocumentXML(data: after).paragraphTexts == expected)
+        }
+    }
+
+    @Test("Inserting above a body row at the header boundary stays in the body")
+    func rowInsertedAboveFirstBodyIsNotHeader() throws {
+        let original = try insertionHeaderFixture(["", "on", "off", "on"])
+        let tableID = try #require(original.tableCatalog().tables.first?.id)
+        let updated = try OOXMLPackage(data: original.editingTableStructure(
+            tableID: tableID, row: 2, column: 0, edit: .insertRowBefore
+        ))
+        let table = try #require(updated.tableCatalog().tables.first)
+        #expect(table.repeatingHeaderRowCount == 2)
+        #expect(table.rows.map(\.repeatsAsHeader) == [true, true, false, false, true])
+        let main = try #require(updated.parts[OOXMLPackage.mainDocumentPath])
+        #expect(try lexicalHeaderFlags(main) == ["bare", "on", "absent", "off", "on"])
+    }
+
+    @Test("The Word row flag uses its namespace, not a local name or specific prefix")
+    func repeatingHeaderIgnoresForeignTableFlag() throws {
+        let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let x = "urn:fixture:extension"
+        let package = try rowFlagPackage(xml: """
+        <w:document xmlns:w="\(w)" xmlns:q="\(w)" xmlns:x="\(x)"
+          xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="x">
+        <w:body><w:tbl><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid>
+        <w:tr><w:trPr><q:tblHeader q:val="on"/></w:trPr><w:tc><w:p/></w:tc></w:tr>
+        <w:tr><w:trPr><x:tblHeader/></w:trPr><w:tc><w:p/></w:tc></w:tr>
+        <w:tr><w:trPr><w:tblHeader/><x:tblHeader/></w:trPr><w:tc><w:p/></w:tc></w:tr>
+        </w:tbl><w:sectPr/></w:body></w:document>
+        """)
+        let initial = try #require(package.tableCatalog().tables.first)
+        #expect(initial.rows.map(\.repeatsAsHeader) == [true, false, true])
+        #expect(initial.repeatingHeaderRowCount == 1)
+        let added = try OOXMLPackage(data: package.editingTableStructure(
+            tableID: initial.id, row: 2, column: 0, edit: .insertRowAfter
+        ))
+        let table = try #require(added.tableCatalog().tables.first)
+        #expect(table.rows.map(\.repeatsAsHeader) == [true, false, true, false])
+        #expect(table.repeatingHeaderRowCount == 1)
+        let main = try #require(added.parts[OOXMLPackage.mainDocumentPath])
+        let doc = try XMLDocument(data: main, options: [.nodeLoadExternalEntitiesNever])
+        let addedProperties = try #require(doc.nodes(forXPath: "//*[local-name()='tr'][last()]/*[local-name()='trPr']").last as? XMLElement)
+        #expect(addedProperties.elements(forLocalName: "tblHeader", uri: w).isEmpty)
+        #expect(addedProperties.elements(forLocalName: "tblHeader", uri: x).count == 1)
+    }
+
+    @Test("A stray header marker after a gap does not propagate or activate an empty prefix")
+    func rowInsertedNearDormantHeader() throws {
+        for flags: [String?] in [["off", "on", nil], ["", "off", "on"]] {
+            let original = try insertionHeaderFixture(flags)
+            let originalTable = try #require(original.tableCatalog().tables.first)
+            let selected = flags[0] == "off" ? 1 : 2
+            let data = try original.editingTableStructure(
+                tableID: originalTable.id, row: selected, column: 1, edit: .insertRowBefore
+            )
+            let table = try #require(try OOXMLPackage(data: data).tableCatalog().tables.first)
+            var retained = originalTable.rows.map(\.repeatsAsHeader)
+            retained.insert(false, at: selected)
+            #expect(table.rows.map(\.repeatsAsHeader) == retained)
+            #expect(table.repeatingHeaderRowCount == originalTable.repeatingHeaderRowCount)
+        }
+    }
+
     @Test("Editing text outside the table preserves direct and inherited-source row flag XML")
     func tableRowFlagsPreservedAfterSave() throws {
         let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -1426,24 +1550,370 @@ struct OOXMLPackageTests {
         #expect(projection.attributedString.string == "He\u{FFFC}llo\n")
     }
 
-    @Test("Resize, move and replace update the existing DrawingML object")
+    @Test("Ruler writes only targeted indent axes, preserves XML order and refuses unsupported paragraph geometry")
+    func strictRulerIndentDelta() throws {
+        let baseline = try OOXMLPackage(data: fixtureDOCX(textRuns: ["Базовый текст"]))
+        let key = OOXMLPackage.mainDocumentPath
+        let ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let authored = """
+        <w:document xmlns:w="\(ns)">
+          <w:body>
+            <w:p><w:pPr><w:spacing w:beforeLines="30" w:after="80" w:line="240" w:lineRule="auto"/><w:ind w:left="600" w:right="280" w:hanging="240"/><w:contextualSpacing/><w:jc w:val="left"/></w:pPr><w:r><w:t>Первый 👩🏽‍💻</w:t></w:r><w:r><w:t xml:space="preserve"> </w:t></w:r><w:r><w:t>абзац</w:t></w:r></w:p>
+            <w:p><w:pPr><w:pStyle w:val="Body"/><w:spacing w:after="50"/><w:jc w:val="both"/></w:pPr><w:r><w:t>Стили</w:t></w:r></w:p>
+          </w:body>
+        </w:document>
+        """
+        let styles = """
+        <w:styles xmlns:w="\(ns)">
+          <w:style w:type="paragraph" w:styleId="Base"><w:pPr><w:ind w:left="160" w:right="130"/></w:pPr></w:style>
+          <w:style w:type="paragraph" w:styleId="Body"><w:basedOn w:val="Base"/></w:style>
+        </w:styles>
+        """
+        func package(_ main: String, rules: String = styles) throws -> OOXMLPackage {
+            try OOXMLPackage(data: baseline.dataByUpdatingParts(updating: [
+                key: Data(main.utf8), "word/styles.xml": Data(rules.utf8)
+            ]))
+        }
+        let source = try package(authored)
+        let old = OOXMLParagraphIndent(left: 600, firstLine: -240, right: 280)
+        let new = OOXMLParagraphIndent(left: 600, firstLine: 160, right: 280)
+        let changed = try OOXMLPackage(data: source.changingRulerIndents(
+            paragraphs: [0], expectedText: ["Первый 👩🏽‍💻 абзац"], from: old, to: new))
+        let main = try #require(changed.parts[key])
+        let doc = try XMLDocument(data: main, options: [.nodeLoadExternalEntitiesNever])
+        let ind = try #require(try doc.nodes(forXPath: "//*[local-name()='ind']").first as? XMLElement)
+        #expect(ind.attribute(forLocalName: "left", uri: ns)?.stringValue == "600")
+        #expect(ind.attribute(forLocalName: "right", uri: ns)?.stringValue == "280")
+        #expect(ind.attribute(forLocalName: "firstLine", uri: ns)?.stringValue == "160")
+        #expect(ind.attribute(forLocalName: "hanging", uri: ns) == nil)
+        #expect(try OOXMLDocumentXML(data: main).paragraphTexts == ["Первый 👩🏽‍💻 абзац", "Стили"])
+        let spacing = try #require(try doc.nodes(forXPath: "//*[local-name()='spacing']").first as? XMLElement)
+        #expect(spacing.attribute(forLocalName: "beforeLines", uri: ns)?.stringValue == "30")
+        #expect(changed.parts.filter { $0.key != key } == source.parts.filter { $0.key != key })
+        #expect(try changed.changingRulerIndents(paragraphs: [0], expectedText: ["Первый 👩🏽‍💻 абзац"],
+                                                 from: new, to: new) == changed.originalData)
+
+        let inherited = try OOXMLPackage(data: source.changingRulerIndents(
+            paragraphs: [1], expectedText: ["Стили"], from: .init(left: 160, firstLine: 0, right: 130),
+            to: .init(left: 160, firstLine: 0, right: 260)))
+        let xml = try XMLDocument(data: #require(inherited.parts[key]), options: [.nodeLoadExternalEntitiesNever])
+        let properties = try #require(try xml.nodes(forXPath: "//*[local-name()='pPr']").last as? XMLElement)
+        #expect(properties.children?.compactMap { ($0 as? XMLElement)?.localName } == ["pStyle","spacing","ind","jc"])
+        let inheritedInd = try #require(properties.elements(forLocalName: "ind", uri: ns).first)
+        #expect(inheritedInd.attributes?.compactMap(\.localName) == ["right"])
+        #expect(inherited.parts["word/styles.xml"] == source.parts["word/styles.xml"])
+
+        let blocked = [
+            authored.replacingOccurrences(of: #"w:left="600""#, with: #"w:left="600" w:leftChars="900""#),
+            authored.replacingOccurrences(of: "<w:contextualSpacing/>", with: "<w:mirrorIndents/>"),
+            authored.replacingOccurrences(of: "<w:r><w:t>Первый", with: #"<w:r><w:fldChar w:fldCharType="begin"/><w:t>Первый"#),
+        ]
+        for body in blocked {
+            let item = try package(body)
+            #expect(throws: OOXMLPackageError.unsafeStructuralParagraphEdit) {
+                try item.changingRulerIndents(paragraphs: [0], expectedText: ["Первый 👩🏽‍💻 абзац"], from: old, to: new)
+            }
+        }
+        #expect(throws: OOXMLPackageError.unsafeStructuralParagraphEdit) {
+            try source.changingRulerIndents(paragraphs: [1], expectedText: ["stale"], from: old, to: new)
+        }
+    }
+
+    @Test("One ruler batch checks distinct baselines atomically and leaves opaque rows untouched")
+    func mixedRulerBatchUsesPerParagraphBaselines() throws {
+        let baseline = try OOXMLPackage(data: fixtureDOCX(textRuns: ["ALFA"]))
+        let main = OOXMLPackage.mainDocumentPath
+        let ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let authored = """
+        <w:document xmlns:w="\(ns)"><w:body>
+        <w:p><w:pPr><w:spacing w:beforeLines="30"/><w:ind w:left="100" w:right="200" w:firstLine="80"/></w:pPr><w:r><w:t>ALFA</w:t></w:r></w:p>
+        <w:p><w:pPr><w:ind w:left="430" w:right="200" w:hanging="160"/></w:pPr><w:r><w:t>BETA 👩🏽‍💻</w:t></w:r></w:p>
+        <w:p><w:bookmarkStart w:id="0" w:name="opaque"/><w:r><w:t>PROTECTED</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>
+        </w:body></w:document>
+        """
+        let source = try OOXMLPackage(data: baseline.dataByUpdatingParts(updating: [main: Data(authored.utf8)]))
+        let first = OOXMLRulerIndentChange(paragraphIndex: 0, expectedText: "ALFA",
+            before: .init(left: 100, firstLine: 80, right: 200), after: .init(left: 100, firstLine: 120, right: 200))
+        let second = OOXMLRulerIndentChange(paragraphIndex: 1, expectedText: "BETA 👩🏽‍💻",
+            before: .init(left: 430, firstLine: -160, right: 200), after: .init(left: 430, firstLine: -120, right: 200))
+        let edited = try OOXMLPackage(data: source.changingRulerIndents([first, second]))
+        let xml = try #require(edited.parts[main])
+        #expect(try OOXMLDocumentXML(data: xml).paragraphTexts == ["ALFA", "BETA 👩🏽‍💻", "PROTECTED"])
+        let doc = try XMLDocument(data: xml)
+        let exact = try doc.nodes(forXPath: "//*[local-name()='ind']").compactMap { $0 as? XMLElement }
+        #expect(exact[0].attribute(forLocalName: "firstLine", uri: ns)?.stringValue == "120")
+        #expect(exact[1].attribute(forLocalName: "hanging", uri: ns)?.stringValue == "120")
+        #expect(exact.allSatisfy { $0.attribute(forLocalName: "right", uri: ns)?.stringValue == "200" })
+        let untouched = try #require(doc.nodes(forXPath: "//*[local-name()='bookmarkStart']").first?.parent)
+        let before = try XMLDocument(data: Data(authored.utf8))
+        let opaque = try #require(before.nodes(forXPath: "//*[local-name()='bookmarkStart']").first?.parent)
+        #expect(untouched.xmlString == opaque.xmlString)
+        #expect(edited.parts.filter { $0.key != main } == source.parts.filter { $0.key != main })
+
+        let zero = OOXMLParagraphIndent(left: 0, firstLine: 0, right: 0)
+        let blocked = OOXMLRulerIndentChange(paragraphIndex: 2, expectedText: "PROTECTED", before: zero, after: zero)
+        let stale = OOXMLRulerIndentChange(paragraphIndex: 1, expectedText: "BETA 👩🏽‍💻", before: zero, after: second.after)
+        #expect(throws: OOXMLPackageError.unsafeStructuralParagraphEdit) { try source.changingRulerIndents([first, second, blocked]) }
+        #expect(throws: OOXMLPackageError.unsafeStructuralParagraphEdit) { try source.changingRulerIndents([first, stale]) }
+        #expect(throws: OOXMLPackageError.unsafeStructuralParagraphEdit) { try source.changingRulerIndents([first, first]) }
+        #expect(source.parts[main] == Data(authored.utf8))
+    }
+
+    @Test("Regenerated paragraph properties follow Word schema order without disturbing an unchanged paragraph")
+    func generatedParagraphPropertiesHaveWordOrder() throws {
+        let baseline = try OOXMLPackage(data: fixtureDOCX(textRuns: ["ALFA"]))
+        let main = OOXMLPackage.mainDocumentPath
+        let ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let authored = """
+        <w:document xmlns:w="\(ns)"><w:body>
+        <w:p><w:pPr><w:keepNext/><w:spacing w:beforeLines="30"/></w:pPr><w:r><w:t>ALFA</w:t></w:r></w:p>
+        </w:body></w:document>
+        """
+        let source = try OOXMLPackage(data: baseline.dataByUpdatingParts(updating: [main: Data(authored.utf8)]))
+        let original = OOXMLEditorSnapshot(attributedString: NSAttributedString(string: "ALFA\n"))
+        let text = NSMutableAttributedString(string: "ALFA\n\nBETA 👩🏽‍💻")
+        let style = NSMutableParagraphStyle()
+        style.tabStops = [NSTextTab(textAlignment: .left, location: 28, options: [:])]
+        style.paragraphSpacingBefore = 4
+        style.headIndent = 20
+        style.firstLineHeadIndent = 23
+        style.alignment = .right
+        text.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 5, length: text.length - 5))
+        let changed = try OOXMLPackage(data: source.applying(original: original, edited: .init(attributedString: text)))
+        let xml = try #require(changed.parts[main])
+        #expect(try OOXMLDocumentXML(data: xml).paragraphTexts == ["ALFA", "", "BETA 👩🏽‍💻"])
+        let document = try XMLDocument(data: xml)
+        let props = try document.nodes(forXPath: "//*[local-name()='pPr']").compactMap { $0 as? XMLElement }
+        let orders = props.map { $0.children?.compactMap { ($0 as? XMLElement)?.localName } ?? [] }
+        #expect(orders == [["keepNext", "spacing"], ["keepNext", "tabs", "spacing", "ind", "jc"],
+                           ["keepNext", "tabs", "spacing", "ind", "jc"]])
+        #expect(props.first?.elements(forLocalName: "spacing", uri: ns).first?
+            .attribute(forLocalName: "beforeLines", uri: ns)?.stringValue == "30")
+        #expect(changed.parts.filter { $0.key != main } == source.parts.filter { $0.key != main })
+    }
+
+    @Test("Inline asymmetric crop and reset preserve source bytes, shared drawing, geometry and text")
+    func inlinePictureCropAndReset() throws {
+        let start = try OOXMLPackage(data: fixtureDOCX(textRuns: ["Слева", " ", "Справа"]))
+        // A genuine 8×8 RGB PNG: red/green upper quadrants; blue/yellow
+        // lower quadrants. Read actual cropped raster pixels, not XML alone.
+        let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAHElEQVR4nGP4z8AARwz/cSAKJZB5//8zwBEVJQC2jU+xpR5PuwAAAABJRU5ErkJggg=="))
+        let a = try OOXMLPackage(data: start.insertingInlineImage(data: png, fileExtension: "png",
+            widthPoints: 80, heightPoints: 40, atEditorUTF16Location: 6, editorText: "Слева Справа\n", name: "Alpha"))
+        let b = try OOXMLPackage(data: a.insertingInlineImage(data: png, fileExtension: "png",
+            widthPoints: 50, heightPoints: 28, atEditorUTF16Location: 13, editorText: "Слева \u{FFFC}Справа\n", name: "Beta"))
+        let key = OOXMLPackage.mainDocumentPath
+        let text = String(decoding: try #require(b.parts[key]), as: UTF8.self)
+        let items = try b.imageCatalog()
+        let main = text.replacingOccurrences(of: #"embed="\#(items[1].relationshipID)""#,
+                                             with: #"embed="\#(items[0].relationshipID)""#)
+        func package(_ xml: String) throws -> OOXMLPackage {
+            try OOXMLPackage(data: b.dataByUpdatingParts(updating: [key: Data(xml.utf8)]))
+        }
+        let source = try package(main)
+        let originals = try source.imageCatalog()
+        let original = originals[0]
+        #expect(original.crop == .zero && originals[1].crop == .zero)
+        #expect(original.mediaPath == originals[1].mediaPath)
+        let crop = OOXMLPictureCrop(left: 50000, top: 50000, right: 0, bottom: 0)
+        let updated = try OOXMLPackage(data: source.croppingInlineImage(id: original.id, crop: crop))
+        let cropped = try updated.imageCatalog()
+        #expect(cropped[0].crop == crop && cropped[0].canEditCrop)
+        #expect(!cropped[0].canEditPagePosition)
+        #expect(cropped[1] == originals[1])
+        #expect(cropped[0].widthPoints == 80 && cropped[0].heightPoints == 40)
+        #expect(cropped[0].imageData == png && cropped[0].id == original.id)
+        #expect(updated.parts.filter { $0.key != key } == source.parts.filter { $0.key != key })
+        #expect(try updated.croppingInlineImage(id: original.id, crop: crop) == updated.originalData)
+
+        let raster = try #require(OOXMLPictureCrop.raster(from: png))
+        let roi = try #require(crop.croppedRaster(raster))
+        #expect(roi.width == 4 && roi.height == 4)
+        let measured = try #require(NSBitmapImageRep(cgImage: roi).colorAt(x: 2, y: 2)?.usingColorSpace(.deviceRGB))
+        #expect(measured.redComponent > 0.9 && measured.greenComponent > 0.9 && measured.blueComponent < 0.1)
+
+        let reset = try OOXMLPackage(data: updated.croppingInlineImage(id: original.id, crop: .zero))
+        #expect(try reset.imageCatalog() == originals)
+        #expect(reset.parts.filter { $0.key != key } == source.parts.filter { $0.key != key })
+        #expect(!String(decoding: try #require(reset.parts[key]), as: UTF8.self).contains("srcRect"))
+
+        let preciseXML = String(decoding: try #require(updated.parts[key]), as: UTF8.self)
+            .replacingOccurrences(of: "'", with: "\"")
+            .replacingOccurrences(of: #"l="50000""#, with: #"l="50.0000%""#)
+        try #require(preciseXML.contains("50.0000%"))
+        let precise = try package(preciseXML)
+        #expect(try precise.imageCatalog().first?.crop == crop)
+        #expect(try precise.croppingInlineImage(id: original.id, crop: crop) == precise.originalData)
+        let changed = try OOXMLPackage(data: precise.croppingInlineImage(
+            id: original.id, crop: .init(left: 50000, top: 0, right: 12500, bottom: 0)))
+        let changedXML = try XMLDocument(data: #require(changed.parts[key]), options: [.nodeLoadExternalEntitiesNever])
+        let rect = try #require(try changedXML.nodes(forXPath: "//*[local-name()='srcRect']").first as? XMLElement)
+        #expect(rect.attribute(forName: "l")?.stringValue == "50.0000%")
+
+
+        for malformed in [
+            preciseXML.replacingOccurrences(of: "50.0000%", with: "-1000"),
+            preciseXML.replacingOccurrences(of: "50.0000%", with: "50.0001%"),
+            preciseXML.replacingOccurrences(of: #"l="50.0000%""#, with: #"l="50000" r="50000""#),
+            preciseXML.replacingOccurrences(of: #"l="50.0000%""#, with: #"l="50000" bogus="1""#),
+            preciseXML.replacingOccurrences(of: "<a:xfrm>", with: #"<a:xfrm rot="60000">"#)
+        ] {
+            let item = try package(malformed)
+            let descriptor = try #require(try item.imageCatalog().first)
+            #expect(descriptor.crop == nil && descriptor.hasUnsupportedInlineCrop)
+            #expect(throws: OOXMLPackageError.unsafeDrawingEdit) {
+                try item.croppingInlineImage(id: original.id, crop: .zero)
+            }
+        }
+        #expect(throws: OOXMLPackageError.unsafeDrawingEdit) {
+            try source.croppingInlineImage(id: original.id, crop: .init(left: Int.max, top: 0, right: 1, bottom: 0))
+        }
+    }
+
+    @Test("Inline image position counts authored breaks, tabs, graphemes and split-run spaces")
+    func inlineImageCaretIsExact() throws {
+        let input = try fixtureDOCX(
+            textRuns: ["ВВОДНАЯ 👩🏽‍💻", " ", "Before"],
+            extraBody: """
+            <w:r><w:rPr><w:b/></w:rPr><w:br w:type="page"/><w:t>LEFT</w:t><w:tab/><w:t>RIGHT</w:t></w:r>
+            """
+        )
+        let package = try OOXMLPackage(data: input)
+        let text = "ВВОДНАЯ 👩🏽‍💻 Before\u{000C}LEFT\tRIGHT"
+        let offset = (text as NSString).range(of: "RIGHT").location
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z1KkAAAAASUVORK5CYII=")!
+        let data = try package.insertingInlineImage(
+            data: png, fileExtension: "png", widthPoints: 64, heightPoints: 32, atEditorUTF16Location: offset,
+            editorText: text + "\n", name: "Synthetic proof"
+        )
+        let updated = try OOXMLPackage(data: data)
+        let marker = "\u{FFFC}"
+        let expected = (text as NSString).replacingCharacters(in: NSRange(location: offset, length: 0), with: marker)
+        let main = try #require(updated.parts[OOXMLPackage.mainDocumentPath])
+        #expect(try OOXMLDocumentXML(data: main).paragraphTexts.first?.utf16.elementsEqual(expected.utf16) == true)
+        let projection = try updated.editorProjection(from: NSAttributedString(string: text + "\n"))
+        #expect(projection.attributedString.string.utf16.elementsEqual((expected + "\n").utf16))
+        #expect(projection.images.first?.editorUTF16Location == offset)
+        #expect(projection.images.first?.imageData == png)
+        let xml = try XMLDocument(data: main)
+        #expect(try xml.nodes(forXPath: "//*[local-name()='br']/@*[local-name()='type']").first?.stringValue == "page")
+        #expect(try xml.nodes(forXPath: "//*[local-name()='r'][./*[local-name()='t']='RIGHT']/*[local-name()='rPr']/*[local-name()='b']").count == 1)
+        let interior = (text as NSString).range(of: "👩🏽‍💻").location + 1
+        #expect(throws: OOXMLPackageError.unsafeStructuralParagraphEdit) {
+            _ = try package.insertingInlineImage(
+                data: png, fileExtension: "png", widthPoints: 64, heightPoints: 32,
+                atEditorUTF16Location: interior, editorText: text + "\n"
+            )
+        }
+    }
+
+    @Test("Adjacent text edits and resizing do not touch the other image; shared media survives deletion")
+    func inlineImageOperationsAreScoped() throws {
+        let source = try OOXMLPackage(data: fixtureDOCX(textRuns: ["Before", " ", "middle", " ", "After"]))
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z1KkAAAAASUVORK5CYII=")!
+        let text = "Before middle After"
+        let first = try OOXMLPackage(data: source.insertingInlineImage(
+            data: png, fileExtension: "png", widthPoints: 80, heightPoints: 40,
+            atEditorUTF16Location: 7, editorText: text + "\n"
+        ))
+        let firstText = "Before \u{FFFC}middle After"
+        let second = try OOXMLPackage(data: first.insertingInlineImage(
+            data: png, fileExtension: "png", widthPoints: 54, heightPoints: 54,
+            atEditorUTF16Location: (firstText as NSString).range(of: "After").location, editorText: firstText + "\n"
+        ))
+        let images = try second.imageCatalog()
+        #expect(images.count == 2)
+        let rescaled = try OOXMLPackage(data: second.updatingImage(id: images[0].id, widthPoints: 100, heightPoints: 50))
+        let scaledImages = try rescaled.imageCatalog()
+        #expect(scaledImages[0].widthPoints == 100)
+        #expect(scaledImages[0].heightPoints == 50)
+        #expect(scaledImages[1] == images[1])
+        let projected = try rescaled.editorProjection(from: NSAttributedString(string: text + "\n")).attributedString
+        let edit = NSMutableAttributedString(attributedString: projected)
+        edit.replaceCharacters(in: (edit.string as NSString).range(of: "middle"), with: "edited")
+        let updated = try OOXMLPackage(data: rescaled.applying(
+            original: OOXMLEditorSnapshot(attributedString: projected),
+            edited: OOXMLEditorSnapshot(attributedString: edit)
+        ))
+        let main = try #require(updated.parts[OOXMLPackage.mainDocumentPath])
+        #expect(try OOXMLDocumentXML(data: main).paragraphTexts == ["Before \u{FFFC}edited \u{FFFC}After"])
+        for path in ["word/_rels/document.xml.rels", "[Content_Types].xml", "word/media/image1.png", "word/media/image2.png"] {
+            #expect(updated.parts[path] == rescaled.parts[path])
+        }
+        let sharedXML = String(decoding: main, as: UTF8.self)
+            .replacingOccurrences(of: images[1].relationshipID, with: images[0].relationshipID)
+        let shared = try OOXMLPackage(data: updated.dataByUpdatingParts(
+            updating: [OOXMLPackage.mainDocumentPath: Data(sharedXML.utf8)]
+        ))
+        let ids = try shared.imageCatalog()
+        #expect(ids.allSatisfy { $0.relationshipID == images[0].relationshipID })
+        let removed = try OOXMLPackage(data: shared.removingImage(id: ids[0].id))
+        let remaining = try #require(try removed.imageCatalog().first)
+        #expect(remaining.id == ids[1].id)
+        #expect(remaining.imageData == png)
+        #expect(removed.parts["word/_rels/document.xml.rels"] == shared.parts["word/_rels/document.xml.rels"])
+    }
+
+    @Test("Inline insertion reserves DrawingML IDs already used by another story")
+    func inlineImageIDsDoNotCollideWithHeader() throws {
+        let baseline = try OOXMLPackage(data: fixtureDOCXWithImages())
+        let oldMain = try #require(baseline.parts[OOXMLPackage.mainDocumentPath])
+        let appended = String(decoding: oldMain, as: UTF8.self)
+            .replacingOccurrences(of: "<w:sectPr>", with: "<w:p><w:r><w:t>Simple</w:t></w:r></w:p><w:sectPr>")
+        let modified = try OOXMLPackage(data: baseline.dataByUpdatingParts(updating: [
+            OOXMLPackage.mainDocumentPath: Data(appended.utf8)
+        ]))
+        let png = try #require(baseline.parts["word/media/image1.png"])
+        let text = "Before\u{FFFC}After\nSimple\n"
+        let offset = (text as NSString).range(of: "Simple").location
+        let updated = try OOXMLPackage(data: modified.insertingInlineImage(
+            data: png, fileExtension: "png", widthPoints: 64, heightPoints: 32,
+            atEditorUTF16Location: offset, editorText: text
+        ))
+        let catalog = try updated.imageCatalog()
+        #expect(catalog.count == 3)
+        #expect(catalog.first(where: { $0.placement == .inline })?.id.split(separator: "#")[1] == "3")
+        #expect(updated.parts["word/header1.xml"] == modified.parts["word/header1.xml"])
+        #expect(updated.parts["word/_rels/header1.xml.rels"] == modified.parts["word/_rels/header1.xml.rels"])
+    }
+
+    @Test("Inline insertion refuses protected structures and a mismatched media format")
+    func inlineImageRejectsUnsafeInput() throws {
+        let initial = try OOXMLPackage(data: fixtureDOCX(
+            textRuns: ["Before"], extraBody: "<w:fldSimple w:instr=\"DATE\"><w:r><w:t>Field</w:t></w:r></w:fldSimple>"
+        ))
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z1KkAAAAASUVORK5CYII=")!
+        #expect(throws: OOXMLPackageError.unsafeStructuralParagraphEdit) {
+            _ = try initial.insertingInlineImage(
+                data: png, fileExtension: "png", widthPoints: 80, heightPoints: 40,
+                atEditorUTF16Location: 3, editorText: "BeforeField\n"
+            )
+        }
+        #expect(throws: OOXMLPackageError.unsafeDrawingEdit) {
+            _ = try initial.insertingInlineImage(
+                data: png, fileExtension: "jpeg", widthPoints: 80, heightPoints: 40,
+                atEditorUTF16Location: 3, editorText: "BeforeField\n"
+            )
+        }
+    }
+
+    @Test("Resize and move update DrawingML; replacement refuses corrupt or unsupported source")
     func updateFloatingImage() throws {
         let source = try fixtureDOCXWithImages()
         let package = try OOXMLPackage(data: source)
         let descriptor = try #require(try package.imageCatalog().first { $0.placement == .floating })
-        let replacement = Data([0x89, 0x50, 0x4E, 0x47])
-
-        let resizedData = try package.updatingImage(
-            id: descriptor.id,
-            widthPoints: 300,
-            heightPoints: 150,
-            replacementData: replacement
-        )
-        let resized = try OOXMLPackage(data: resizedData)
+        let brokenPNG = Data([0x89, 0x50, 0x4E, 0x47])
+        #expect(throws: OOXMLPackageError.unsafeDrawingEdit) {
+            try package.updatingImage(id: descriptor.id, widthPoints: 300, heightPoints: 150,
+                                      replacementData: brokenPNG)
+        }
+        let resized = try OOXMLPackage(data: package.updatingImage(
+            id: descriptor.id, widthPoints: 300, heightPoints: 150
+        ))
         let resizedDescriptor = try #require(try resized.imageCatalog().first { $0.id == descriptor.id })
         #expect(abs(resizedDescriptor.widthPoints - 300) < 0.01)
         #expect(abs(resizedDescriptor.heightPoints - 150) < 0.01)
-        #expect(resized.parts["word/media/image1.png"] == replacement)
+        #expect(resized.parts["word/media/image1.png"] == package.parts["word/media/image1.png"])
 
         let movedData = try resized.movingFloatingImage(
             id: descriptor.id,
@@ -1455,6 +1925,70 @@ struct OOXMLPackageTests {
         #expect(abs((movedDescriptor.horizontalPosition?.offsetPoints ?? 0) - 50) < 0.01)
         #expect(abs((movedDescriptor.verticalPosition?.offsetPoints ?? 0) - 70) < 0.01)
         #expect(movedDescriptor.horizontalPosition?.relativeFrom == "page")
+    }
+
+    @Test("Replacing only one of two shared pictures preserves metadata, packed JPEG bytes and old relations")
+    func replaceSharedPictureCopyOnWrite() throws {
+        let start = try OOXMLPackage(data: fixtureDOCX(textRuns: ["ΑБ"]))
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z1KkAAAAASUVORK5CYII=")!
+        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 1,
+            bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0))
+        bitmap.setColor(.red, atX: 0, y: 0)
+        bitmap.setColor(.green, atX: 1, y: 0)
+        let jpeg = try #require(bitmap.representation(using: .jpeg, properties: [:]))
+        let a = try OOXMLPackage(data: start.insertingInlineImage(data: png, fileExtension: "png",
+            widthPoints: 60, heightPoints: 30, atEditorUTF16Location: 1, editorText: "ΑБ\n", name: "Alpha"))
+        let original = try OOXMLPackage(data: a.insertingInlineImage(data: png, fileExtension: "png",
+            widthPoints: 90, heightPoints: 45, atEditorUTF16Location: 3, editorText: "Α\u{FFFC}Б\n", name: "Beta"))
+        let originalImages = try original.imageCatalog()
+        #expect(originalImages.count == 2)
+        let storyPath = OOXMLPackage.mainDocumentPath
+        let relPath = "word/_rels/document.xml.rels"
+        let story = String(decoding: try #require(original.parts[storyPath]), as: UTF8.self)
+        let rels = String(decoding: try #require(original.parts[relPath]), as: UTF8.self)
+        let targetA = originalImages[0].relationshipID
+        let targetB = originalImages[1].relationshipID
+        for sameID in [true, false] {
+            var edits: [String: Data] = [:]
+            if sameID {
+                edits[storyPath] = Data(story.replacingOccurrences(of: "embed=\"\(targetB)\"", with: "embed=\"\(targetA)\"").utf8)
+            } else {
+                edits[relPath] = Data(rels.replacingOccurrences(of: "media/image2.png", with: "media/image1.png").utf8)
+            }
+            let source = try OOXMLPackage(data: original.dataByUpdatingParts(updating: edits))
+            let items = try source.imageCatalog()
+            let first = items[0], second = items[1]
+            #expect(first.mediaPath == second.mediaPath)
+            #expect((first.relationshipID == second.relationshipID) == sameID)
+            let result = try OOXMLPackage(data: source.updatingImage(
+                id: first.id, widthPoints: 60, heightPoints: 30, replacementData: jpeg
+            ))
+            let out = try result.imageCatalog()
+            #expect(out.count == 2 && out[1] == second)
+            #expect(out[0].name == "Alpha" && out[0].id.split(separator: "#")[1] == first.id.split(separator: "#")[1])
+            #expect(out[0].relationshipID != first.relationshipID && out[0].relationshipID != second.relationshipID)
+            #expect(out[0].widthPoints == 60 && out[0].heightPoints == 30)
+            let replacementPath = try #require(out[0].mediaPath)
+            #expect(replacementPath.hasSuffix(".jpeg"))
+            #expect(out[0].imageData == jpeg && result.parts[replacementPath] == jpeg)
+            #expect(result.parts["word/media/image1.png"] == png && result.parts["word/media/image2.png"] == png)
+            let changes = Set([storyPath, relPath, "[Content_Types].xml"])
+            let untouchedBefore = source.parts.filter { !changes.contains($0.key) }
+            let untouchedAfter = result.parts.filter { !changes.contains($0.key) && $0.key != replacementPath }
+            #expect(untouchedBefore == untouchedAfter)
+            let manifest = try XMLDocument(data: #require(result.parts["[Content_Types].xml"]),
+                                          options: [.nodeLoadExternalEntitiesNever])
+            let entries = manifest.rootElement()?.children?.compactMap { $0 as? XMLElement } ?? []
+            let override = entries.first { $0.localName == "Override"
+                && $0.attribute(forName: "PartName")?.stringValue == "/" + replacementPath }
+            let defaultEntry = entries.first { $0.localName == "Default"
+                && $0.attribute(forName: "Extension")?.stringValue?.lowercased() == "jpeg" }
+            #expect((override ?? defaultEntry)?.attribute(forName: "ContentType")?.stringValue == "image/jpeg")
+            #expect(try result.updatingImage(id: out[0].id, widthPoints: 60, heightPoints: 30, replacementData: jpeg) == result.originalData)
+            let dropped = try OOXMLPackage(data: source.removingImage(id: first.id))
+            #expect(try dropped.imageCatalog().first?.imageData == png)
+        }
     }
 
     @Test("Deleting a drawing removes only its unused relationship and media")
@@ -1475,6 +2009,411 @@ struct OOXMLPackageTests {
         #expect(updated.parts["word/media/image2.png"] != nil)
         #expect(!documentXML.contains("Body image"))
         #expect(!rels.contains("rId5"))
+    }
+
+    private func floatingPreviewFixture(
+        wrapXML: String, behind: String = "0", position: String = "page",
+        verticalPosition: String = "page", rotation: String = "", hidden: Bool = false, mediaTarget: String? = nil
+    ) throws -> OOXMLPackage {
+        let baseline = try OOXMLPackage(data: fixtureDOCXWithImages())
+        let source = try #require(baseline.parts[OOXMLPackage.mainDocumentPath])
+        let shape = """
+        <pic:spPr><a:xfrm\(rotation)><a:off x="0" y="0"/><a:ext cx="2540000" cy="1270000"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>
+        """
+        let start = """
+        <wp:anchor distT="101600" distB="76200" distL="114300" distR="139700"
+          simplePos="0" relativeHeight="91" behindDoc="\(behind)" hidden="\(hidden ? "1" : "0")"
+          locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/>
+        """
+        let xml = String(decoding: source, as: UTF8.self)
+            .replacingOccurrences(of: "<wp:anchor distT=\"0\" distR=\"0\" distB=\"0\" distL=\"0\" behindDoc=\"0\">", with: start)
+            .replacingOccurrences(of: "<wp:positionH relativeFrom=\"page\">", with: "<wp:positionH relativeFrom=\"\(position)\">")
+            .replacingOccurrences(of: "<wp:positionV relativeFrom=\"page\">", with: "<wp:positionV relativeFrom=\"\(verticalPosition)\">")
+            .replacingOccurrences(of: "<wp:wrapSquare wrapText=\"bothSides\"/>", with: wrapXML)
+            .replacingOccurrences(of: "<a:graphicData>", with: "<a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">")
+            .replacingOccurrences(of: "</pic:blipFill></pic:pic>", with: "<a:stretch><a:fillRect/></a:stretch></pic:blipFill>\(shape)</pic:pic>")
+        var parts = [OOXMLPackage.mainDocumentPath: Data(xml.utf8)]
+        if let mediaTarget {
+            let path = "word/_rels/document.xml.rels"
+            let rels = String(decoding: try #require(baseline.parts[path]), as: UTF8.self)
+            parts[path] = Data(rels.replacingOccurrences(of: "media/image1.png", with: mediaTarget).utf8)
+        }
+        return try OOXMLPackage(data: baseline.dataByUpdatingParts(updating: parts))
+    }
+
+    @Test("Floating import distinguishes explicit offsets, lexical behindDoc and child wrap distances")
+    func fixedFloatingPreviewReadsWordGeometry() throws {
+        let behind = try floatingPreviewFixture(wrapXML: "<wp:wrapNone/>", behind: "true", position: "margin")
+        let image = try #require(try behind.imageCatalog().first { $0.placement == .floating })
+        if case let .fixed(layout) = image.floatingImport {
+            #expect(layout.horizontal.reference == .margin)
+            #expect(layout.horizontal.points == 100)
+            #expect(layout.vertical.reference == .page)
+            #expect(layout.vertical.points == 200)
+            #expect(layout.widthPoints == 200 && layout.heightPoints == 100)
+            #expect(layout.stackOrder == 91 && layout.behindText && layout.allowsOverlap)
+            #expect(layout.wrapping == .none)
+        } else { Issue.record("Expected explicit geometry, got \(String(describing: image.floatingImport))") }
+
+        let right = try floatingPreviewFixture(wrapXML: """
+        <wp:wrapSquare wrapText="right" distT="76200" distB="127000" distL="76200" distR="304800"/>
+        """)
+        if case let .fixed(layout) = try right.imageCatalog().first?.floatingImport {
+            #expect(layout.wrapping == .square(.right))
+            #expect(layout.distances.top == 6 && layout.distances.bottom == 10)
+            #expect(layout.distances.left == 6 && layout.distances.right == 24)
+        } else { Issue.record("Expected right-side square wrapping") }
+
+        let topBottom = try floatingPreviewFixture(wrapXML: "<wp:wrapTopAndBottom distT=\"76200\"/>")
+        if case let .fixed(layout) = try topBottom.imageCatalog().first?.floatingImport {
+            #expect(layout.wrapping == .topAndBottom)
+            #expect(layout.distances.top == 6 && layout.distances.bottom == 6)
+        } else { Issue.record("Expected top-and-bottom wrapping") }
+    }
+
+    @Test("The native Word default Square keeps its independent column/paragraph references")
+    func floatingSquareUsesActualColumnAndParagraphReferences() throws {
+        let doc = try floatingPreviewFixture(
+            wrapXML: "<wp:wrapSquare wrapText=\"bothSides\" distL=\"114300\" distR=\"114300\"/>",
+            position: "column", verticalPosition: "paragraph"
+        )
+        let item = try #require(try doc.imageCatalog().first)
+        if case let .fixed(layout) = item.floatingImport {
+            #expect(layout.followsParagraph)
+            #expect(layout.horizontal.reference == .column)
+            #expect(layout.vertical.reference == .paragraph)
+            #expect(layout.horizontal.points == 100)
+            #expect(layout.vertical.points == 200)
+            #expect(layout.wrapping == .square(.bothSides))
+            #expect(layout.distances.left == 9 && layout.distances.right == 9)
+        } else { Issue.record("Expected recognized column/paragraph Square") }
+        let text = try doc.editorProjection(from: NSAttributedString(string: "BeforeAfter\n")).attributedString
+        let baseline = OOXMLEditorSnapshot(attributedString: text)
+        #expect(try doc.applying(original: baseline, edited: baseline) == doc.originalData)
+    }
+
+    @Test("Mixed or unproven relative positions are never displayed as fixed geometry")
+    func leavesOtherRelativeWrappingAlone() throws {
+        let square = "<wp:wrapSquare wrapText=\"bothSides\"/>"
+        let mixed = try floatingPreviewFixture(wrapXML: square, position: "margin", verticalPosition: "paragraph")
+        let front = try floatingPreviewFixture(wrapXML: "<wp:wrapNone/>", position: "column", verticalPosition: "paragraph")
+        let oneSided = try floatingPreviewFixture(
+            wrapXML: "<wp:wrapSquare wrapText=\"right\"/>", position: "column", verticalPosition: "paragraph"
+        )
+        #expect(try mixed.imageCatalog().first?.floatingImport == .preserved(.position))
+        #expect(try front.imageCatalog().first?.floatingImport == .preserved(.wrapping))
+        #expect(try oneSided.imageCatalog().first?.floatingImport == .preserved(.wrapping))
+    }
+
+    @Test("Unshown floating drawing modes and hidden drawings preserve their source package")
+    func unsupportedFloatingPreviewsPreserveSourceArchive() throws {
+        let relative = try floatingPreviewFixture(wrapXML: "<wp:wrapNone/>", position: "character")
+        let rotated = try floatingPreviewFixture(wrapXML: "<wp:wrapNone/>", rotation: " rot=\"5400000\"")
+        let opaqueWrap = try floatingPreviewFixture(wrapXML: "<wp:wrapTight wrapText=\"bothSides\"/>")
+        let missing = try floatingPreviewFixture(wrapXML: "<wp:wrapNone/>", mediaTarget: "../../../outside.png")
+        let hidden = try floatingPreviewFixture(wrapXML: "<wp:wrapNone/>", hidden: true)
+        let absolute = try floatingPreviewFixture(wrapXML: "<wp:wrapNone/>", mediaTarget: "/word/media/%69mage1.png")
+        let cases: [(OOXMLPackage, OOXMLFloatingImport)] = [
+            (relative, .preserved(.position)), (rotated, .preserved(.shape)),
+            (opaqueWrap, .preserved(.wrapping)), (missing, .preserved(.image)), (hidden, .hidden)
+        ]
+        for (package, expected) in cases {
+            let object = try #require(try package.imageCatalog().first { $0.placement == .floating })
+            #expect(object.floatingImport == expected)
+            let live = try package.editorProjection(from: NSAttributedString(string: "BeforeAfter\n")).attributedString
+            let snapshot = OOXMLEditorSnapshot(attributedString: live)
+            #expect(live.string == "Before\u{FFFC}After\n")
+            #expect(try package.applying(original: snapshot, edited: snapshot) == package.originalData)
+            #expect(live.attribute(.attachment, at: 6, effectiveRange: nil) == nil)
+            #expect(live.attribute(.ooxmlFloatingAnchor, at: 6, effectiveRange: nil) as? Bool == true)
+        }
+        #expect(try absolute.imageCatalog().first?.mediaPath == "word/media/image1.png")
+    }
+
+    @Test("Moving an embedded image into no-wrap layers preserves all other parts and authored text")
+    func inlinePicturePositionPreservesArchive() throws {
+        let start = try OOXMLPackage(data: fixtureDOCX(textRuns: ["До ", " ", "👩🏽‍💻 После"]))
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z1KkAAAAASUVORK5CYII=")!
+        let text = try OOXMLDocumentXML(data: #require(start.parts[OOXMLPackage.mainDocumentPath]))
+            .paragraphTexts.joined(separator: "\n") + "\n"
+        let first = try OOXMLPackage(data: start.insertingInlineImage(
+            data: png, fileExtension: "png", widthPoints: 64, heightPoints: 32,
+            atEditorUTF16Location: 2, editorText: text, name: "Original ‹Picture›"
+        ))
+        let firstImage = try #require(try first.imageCatalog().first)
+        #expect(firstImage.canEditPagePosition)
+        let front = OOXMLPicturePosition(layer: .inFrontOfText, reference: .page, xPoints: 128.25, yPoints: 95.15)
+        let after = try OOXMLPackage(data: first.changingImagePosition(id: firstImage.id, to: front))
+        let floating = try #require(try after.imageCatalog().first)
+        #expect(floating.id == firstImage.id)
+        #expect(floating.canEditPagePosition)
+        #expect(floating.placement == .floating)
+        #expect(floating.name == firstImage.name)
+        #expect(floating.offsetInParagraphUTF16 == firstImage.offsetInParagraphUTF16)
+        #expect(floating.widthPoints == firstImage.widthPoints && floating.heightPoints == firstImage.heightPoints)
+        let beforeXML = try #require(first.parts[OOXMLPackage.mainDocumentPath])
+        let afterXML = try #require(after.parts[OOXMLPackage.mainDocumentPath])
+        #expect(try OOXMLDocumentXML(data: beforeXML).paragraphTexts == OOXMLDocumentXML(data: afterXML).paragraphTexts)
+        #expect(after.parts.filter { $0.key != OOXMLPackage.mainDocumentPath }
+                == first.parts.filter { $0.key != OOXMLPackage.mainDocumentPath })
+        let xml = try XMLDocument(data: afterXML, options: [.nodeLoadExternalEntitiesNever])
+        let newAnchor = try #require(try xml.nodes(forXPath: "//*[local-name()='anchor']").first as? XMLElement)
+        #expect(newAnchor.children?.compactMap { ($0 as? XMLElement)?.localName }
+                == ["simplePos", "positionH", "positionV", "extent", "effectExtent", "wrapNone",
+                    "docPr", "cNvGraphicFramePr", "graphic"])
+        #expect(try after.changingImagePosition(id: floating.id, to: front) == after.originalData)
+        let behind = OOXMLPicturePosition(layer: .behindText, reference: .margin, xPoints: -5.05, yPoints: 22.25)
+        let behindDoc = try OOXMLPackage(data: after.changingImagePosition(id: floating.id, to: behind))
+        let changed = try #require(try behindDoc.imageCatalog().first)
+        #expect(changed.id == floating.id)
+        #expect(changed.isBehindText && changed.canEditPagePosition)
+        #expect(changed.horizontalPosition?.relativeFrom == "margin" && changed.verticalPosition?.relativeFrom == "margin")
+        #expect(changed.horizontalPosition?.offsetPoints == -5.05 && changed.verticalPosition?.offsetPoints == 22.25)
+        #expect(behindDoc.parts.filter { $0.key != OOXMLPackage.mainDocumentPath }
+                == first.parts.filter { $0.key != OOXMLPackage.mainDocumentPath })
+    }
+
+    @Test("Fixed Square round trips no-op and effective author-specified gaps")
+    func fixedSquarePositionRoundTrip() throws {
+        let start = try floatingPreviewFixture(
+            wrapXML: "<wp:wrapSquare wrapText=\"bothSides\" distL=\"0\" distR=\"304800\" distT=\"76200\"/>"
+        )
+        let item = try #require(try start.imageCatalog().first)
+        #expect(item.canEditPagePosition)
+        guard case let .fixed(original) = item.floatingImport else { Issue.record("Missing source geometry"); return }
+        let current = OOXMLPicturePosition(layer: .aroundFrame, reference: .page,
+                                           xPoints: original.horizontal.points, yPoints: original.vertical.points)
+        #expect(try start.changingImagePosition(id: item.id, to: current) == start.originalData)
+        let marginSquare = OOXMLPicturePosition(layer: .aroundFrame, reference: .margin, xPoints: 45.25, yPoints: 128.65)
+        let moved = try OOXMLPackage(data: start.changingImagePosition(id: item.id, to: marginSquare))
+        let movedItem = try #require(try moved.imageCatalog().first)
+        #expect(movedItem.canEditPagePosition && movedItem.id == item.id)
+        let square = try #require(moved.parts[OOXMLPackage.mainDocumentPath])
+        let squareTree = try XMLDocument(data: square, options: [.nodeLoadExternalEntitiesNever])
+        let wrap = try #require(try squareTree.nodes(forXPath: "//*[local-name()='wrapSquare']").first as? XMLElement)
+        #expect(wrap.attribute(forName: "distL")?.stringValue == "0")
+        #expect(wrap.attribute(forName: "distR")?.stringValue == "304800")
+        #expect(wrap.attribute(forName: "distT")?.stringValue == "76200")
+        let behind = OOXMLPicturePosition(layer: .behindText, reference: .margin, xPoints: 45.25, yPoints: 128.65)
+        let none = try OOXMLPackage(data: moved.changingImagePosition(id: item.id, to: behind))
+        let noWrap = try #require(try none.imageCatalog().first)
+        #expect(noWrap.wrapMode == .none && noWrap.isBehindText && noWrap.canEditPagePosition)
+        let after = try OOXMLPackage(data: none.changingImagePosition(id: item.id, to: marginSquare))
+        let afterItem = try #require(try after.imageCatalog().first)
+        guard case let .fixed(geometry) = afterItem.floatingImport else { Issue.record("Missing Square geometry"); return }
+        #expect(geometry.wrapping == .square(.bothSides) && !geometry.behindText)
+        #expect(geometry.distances == original.distances)
+        #expect(geometry.horizontal.reference == .margin && geometry.vertical.reference == .margin)
+        #expect(geometry.horizontal.points == 45.25 && geometry.vertical.points == 128.65)
+        #expect(after.parts.filter { $0.key != OOXMLPackage.mainDocumentPath }
+                == start.parts.filter { $0.key != OOXMLPackage.mainDocumentPath })
+        let automatic = try floatingPreviewFixture(wrapXML: "<wp:wrapSquare wrapText=\"largest\" distL=\"0\"/>")
+        let unsupported = try #require(try automatic.imageCatalog().first)
+        #expect(!unsupported.canEditPagePosition)
+        #expect(throws: OOXMLPackageError.unsafeDrawingEdit) {
+            try automatic.changingImagePosition(id: unsupported.id, to: marginSquare)
+        }
+    }
+
+    @Test("An exact Square side no-op and move retain the authored side and child distances")
+    func fixedSquareSidePosition() throws {
+        let start = try floatingPreviewFixture(wrapXML: """
+        <wp:wrapSquare wrapText="right" distL="0" distR="304800" distT="76200" distB="127000"><wp:effectExtent t="0" b="0" l="0" r="0"/></wp:wrapSquare>
+        """)
+        let item = try #require(try start.imageCatalog().first)
+        #expect(item.canEditPagePosition)
+        let current = OOXMLPicturePosition(layer: .aroundFrame, reference: .page,
+                                           xPoints: 100, yPoints: 200, squareSide: .right)
+        #expect(try start.changingImagePosition(id: item.id, to: current) == start.originalData)
+        let shifted = try OOXMLPackage(data: start.changingImagePosition(id: item.id, to: .init(
+            layer: .aroundFrame, reference: .margin, xPoints: 48, yPoints: 150, squareSide: .right
+        )))
+        let explicitLeft = try OOXMLPackage(data: shifted.changingImagePosition(id: item.id, to: .init(
+            layer: .aroundFrame, reference: .margin, xPoints: 48, yPoints: 150, squareSide: .left
+        )))
+        for (pack, side) in [(shifted, OOXMLFloatingImport.Side.right), (explicitLeft, .left)] {
+            if case let .fixed(read) = try pack.imageCatalog().first?.floatingImport {
+                #expect(read.wrapping == .square(side))
+                #expect(read.distances.left == 0 && read.distances.right == 24)
+                #expect(read.distances.top == 6 && read.distances.bottom == 10)
+            } else { Issue.record("Expected to keep the specified Square side"); continue }
+            let key = OOXMLPackage.mainDocumentPath
+            let main = try XMLDocument(data: #require(pack.parts[key]), options: [.nodeLoadExternalEntitiesNever])
+            let rule = try #require(try main.nodes(forXPath: "//*[local-name()='wrapSquare']").first as? XMLElement)
+            #expect(rule.attribute(forName: "wrapText")?.stringValue == side.rawValue)
+            #expect(rule.attribute(forName: "distL")?.stringValue == "0")
+            #expect(rule.attribute(forName: "distR")?.stringValue == "304800")
+            #expect(rule.children?.compactMap { ($0 as? XMLElement)?.localName } == ["effectExtent"])
+            #expect(pack.parts.filter { $0.key != key } == start.parts.filter { $0.key != key })
+        }
+    }
+
+    @Test("Top/Bottom takes child distances and effect bounds and preserves them on same-mode edits")
+    func topAndBottomChildWrapPrecedence() throws {
+        let baseline = try floatingPreviewFixture(wrapXML: """
+        <wp:wrapTopAndBottom distT="0" distB="127000"><wp:effectExtent t="38100" b="50800" l="12700" r="25400"/></wp:wrapTopAndBottom>
+        """)
+        let key = OOXMLPackage.mainDocumentPath
+        let text = String(decoding: try #require(baseline.parts[key]), as: UTF8.self)
+        let anchorExtent = "<wp:effectExtent t=\"152400\" b=\"177800\" l=\"63500\" r=\"76200\"/>"
+        let source = try OOXMLPackage(data: baseline.dataByUpdatingParts(updating: [
+            key: Data(text.replacingOccurrences(of: "<wp:wrapTopAndBottom", with: anchorExtent + "<wp:wrapTopAndBottom").utf8)
+        ]))
+        let item = try #require(try source.imageCatalog().first)
+        #expect(item.canEditPagePosition)
+        guard case let .fixed(read) = item.floatingImport else { Issue.record("Missing Top/Bottom geometry"); return }
+        #expect(read.wrapping == .topAndBottom)
+        #expect(read.distances.top == 0 && read.distances.bottom == 10)
+        #expect(read.effectExtents.top == 3 && read.effectExtents.bottom == 4)
+        #expect(read.effectExtents.left == 1 && read.effectExtents.right == 2)
+        #expect(read.hasNonzeroEffectMetadata)
+        let exact = OOXMLPicturePosition(layer: .topAndBottom, reference: .page, xPoints: 100, yPoints: 200)
+        #expect(try source.changingImagePosition(id: item.id, to: exact) == source.originalData)
+        let moved = try OOXMLPackage(data: source.changingImagePosition(id: item.id, to: .init(
+            layer: .topAndBottom, reference: .margin, xPoints: 42, yPoints: 56
+        )))
+        let movedItem = try #require(try moved.imageCatalog().first)
+        guard case let .fixed(after) = movedItem.floatingImport else { Issue.record("Missing moved geometry"); return }
+        #expect(after.effectExtents == read.effectExtents && after.distances == read.distances)
+        #expect(after.horizontal.reference == .margin && after.vertical.reference == .margin)
+        #expect(moved.parts.filter { $0.key != key } == source.parts.filter { $0.key != key })
+        #expect(throws: OOXMLPackageError.unsafeDrawingEdit) {
+            try source.changingImagePosition(id: item.id, to: .init(
+                layer: .behindText, reference: .page, xPoints: 100, yPoints: 200
+            ))
+        }
+
+        let noChild = text.replacingOccurrences(
+            of: "<wp:effectExtent t=\"38100\" b=\"50800\" l=\"12700\" r=\"25400\"/>", with: ""
+        )
+        let parent = try OOXMLPackage(data: baseline.dataByUpdatingParts(updating: [
+            key: Data(noChild.replacingOccurrences(of: "<wp:wrapTopAndBottom", with: anchorExtent + "<wp:wrapTopAndBottom").utf8)
+        ]))
+        if case let .fixed(withParent) = try parent.imageCatalog().first?.floatingImport {
+            #expect(withParent.distances.top == 0 && withParent.distances.bottom == 10)
+            #expect(withParent.effectExtents.top == 12 && withParent.effectExtents.bottom == 14)
+        } else { Issue.record("Missing anchor fallback for a bare Top/Bottom wrap") }
+    }
+
+    @Test("Top/Bottom reattachment moves a single original drawing run and keeps untouched DOCX parts")
+    func reattachFixedTopBottomToOrdinaryPredecessor() throws {
+        let baseline = try floatingPreviewFixture(wrapXML: #"<wp:wrapTopAndBottom distT="76200" distB="127000"/>"#)
+        let key = OOXMLPackage.mainDocumentPath
+        let predecessor = #"<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>Обычный 👩🏽‍💻</w:t></w:r><w:r><w:t xml:space="preserve"> </w:t></w:r><w:r><w:t>абзац</w:t></w:r></w:p>"#
+        let unrelated = #"<w:p><w:proofErr w:type="spellStart"/><w:r><w:t>Другой</w:t></w:r><w:proofErr w:type="spellEnd"/></w:p>"#
+        let text = String(decoding: try #require(baseline.parts[key]), as: UTF8.self)
+            .replacingOccurrences(of: "<w:body>", with: "<w:body>" + predecessor)
+            .replacingOccurrences(of: "<w:sectPr>", with: unrelated + "<w:sectPr>")
+        func package(_ xml: String) throws -> OOXMLPackage {
+            try OOXMLPackage(data: baseline.dataByUpdatingParts(updating: [key: Data(xml.utf8)]))
+        }
+        let source = try package(text)
+        let image = try #require(try source.imageCatalog().first)
+        let expected = OOXMLPictureReattachmentTarget(paragraphIndex: 0, text: "Обычный 👩🏽‍💻 абзац")
+        #expect(try source.pictureReattachmentTargets(id: image.id) == [expected])
+        let target = OOXMLPicturePosition(layer: .topAndBottom, reference: .page, xPoints: 90, yPoints: 150)
+        let revised = try OOXMLPackage(data: source.changingImagePosition(id: image.id, to: target, reattachingTo: expected))
+        let moved = try #require(try revised.imageCatalog().first)
+        #expect(moved.id == image.id && moved.paragraphIndex == 0)
+        #expect(moved.offsetInParagraphUTF16 == expected.text.utf16.count)
+        #expect(moved.imageData == image.imageData && moved.mediaPath == image.mediaPath)
+        #expect(revised.parts.filter { $0.key != key } == source.parts.filter { $0.key != key })
+        let main = try #require(revised.parts[key])
+        #expect(try OOXMLDocumentXML(data: main).paragraphTexts == [expected.text + "\u{FFFC}", "BeforeAfter", "Другой"])
+        #expect(String(decoding: main, as: UTF8.self).contains(#"w:type="spellEnd""#))
+
+        let rejected = [
+            text.replacingOccurrences(of: #"locked="0""#, with: #"locked="1""#),
+            text.replacingOccurrences(of: "<w:body>", with: #"<w:body><w:bookmarkStart w:id="0" w:name="onBoth"/>"#)
+                .replacingOccurrences(of: "<w:sectPr>", with: #"<w:bookmarkEnd w:id="0"/><w:sectPr>"#),
+            text.replacingOccurrences(of: predecessor, with: predecessor + #"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#),
+            text.replacingOccurrences(of: "<w:t>Before</w:t></w:r><w:r><w:drawing>",
+                                     with: "<w:t>Before</w:t><w:drawing>")
+                .replacingOccurrences(of: "</w:drawing></w:r><w:r><w:t>After</w:t>",
+                                     with: "</w:drawing><w:t>After</w:t>"),
+            text.replacingOccurrences(of: "<w:t>Before</w:t>", with: #"<w:fldChar w:fldCharType="begin"/><w:t>Before</w:t>"#),
+            text.replacingOccurrences(of: "<w:body>", with: #"<w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#)
+                .replacingOccurrences(of: unrelated, with: #"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"# + unrelated),
+            text.replacingOccurrences(of: predecessor, with: predecessor.replacingOccurrences(
+                of: "<w:p>", with: "<w:p><w:pPr><w:sectPr/></w:pPr>")),
+        ]
+        for xml in rejected {
+            let item = try package(xml)
+            #expect(try item.pictureReattachmentTargets(id: image.id).isEmpty)
+            #expect(throws: OOXMLPackageError.unsafeDrawingEdit) {
+                try item.changingImagePosition(id: image.id, to: target, reattachingTo: expected)
+            }
+        }
+        #expect(throws: OOXMLPackageError.unsafeDrawingEdit) {
+            try source.changingImagePosition(id: image.id, to: target,
+                reattachingTo: .init(paragraphIndex: 0, text: "stale"))
+        }
+        #expect(throws: OOXMLPackageError.unsafeDrawingEdit) {
+            try source.changingImagePosition(id: image.id,
+                to: .init(layer: .topAndBottom, reference: .page, xPoints: 100, yPoints: 200), reattachingTo: expected)
+        }
+    }
+
+    @Test("Ordinary Top/Bottom switches without losing the Square side spacing or zero-effect metadata")
+    func switchFixedWrapModesKeepsEffectiveGaps() throws {
+        let source = try floatingPreviewFixture(wrapXML: """
+        <wp:wrapSquare wrapText="bothSides" distL="0" distR="304800" distT="76200" distB="127000"><wp:effectExtent t="0" b="0" l="0" r="0"/></wp:wrapSquare>
+        """)
+        let first = try #require(try source.imageCatalog().first)
+        let id = first.id
+        guard case let .fixed(original) = first.floatingImport else { Issue.record("Missing Square geometry"); return }
+        func changed(_ data: OOXMLPackage, _ layer: OOXMLPicturePosition.Layer) throws -> OOXMLPackage {
+            try OOXMLPackage(data: data.changingImagePosition(id: id, to: .init(
+                layer: layer, reference: .page, xPoints: 100, yPoints: 200
+            )))
+        }
+        let top = try changed(source, .topAndBottom)
+        let key = OOXMLPackage.mainDocumentPath
+        let main = try XMLDocument(data: #require(top.parts[key]), options: [.nodeLoadExternalEntitiesNever])
+        let node = try #require(try main.nodes(forXPath: "//*[local-name()='wrapTopAndBottom']").first as? XMLElement)
+        #expect(node.attribute(forName: "distL") == nil && node.attribute(forName: "distR") == nil)
+        #expect(node.children?.compactMap { ($0 as? XMLElement)?.localName } == ["effectExtent"])
+        if case let .fixed(geometry) = try top.imageCatalog().first?.floatingImport {
+            #expect(geometry.wrapping == .topAndBottom)
+            #expect(geometry.distances.top == original.distances.top && geometry.distances.bottom == original.distances.bottom)
+            #expect(!geometry.hasNonzeroEffectMetadata)
+        } else { Issue.record("Missing Top/Bottom") }
+
+        let restored = try changed(try changed(top, .behindText), .aroundFrame)
+        guard case let .fixed(last) = try restored.imageCatalog().first?.floatingImport
+        else { Issue.record("Missing restored Square"); return }
+        #expect(last.wrapping == .square(.bothSides))
+        #expect(last.distances == original.distances && last.effectExtents == original.effectExtents)
+        #expect(restored.parts.filter { $0.key != key } == source.parts.filter { $0.key != key })
+    }
+
+    @Test("The position command rejects every drawing outside the fixed ordinary body subset")
+    func imagePositionRefusesUnsupportedSource() throws {
+        let requested = OOXMLPicturePosition(layer: .behindText, reference: .page, xPoints: 100, yPoints: 100)
+        let ordinary = try floatingPreviewFixture(wrapXML: "<wp:wrapNone/>")
+        let current = try #require(try ordinary.imageCatalog().first)
+        #expect(current.canEditPagePosition)
+        #expect(throws: OOXMLPackageError.unsafeDrawingEdit) {
+            try ordinary.changingImagePosition(id: current.id,
+                to: .init(layer: .behindText, reference: .page, xPoints: .infinity, yPoints: 42))
+        }
+        let unsupported = try [
+            floatingPreviewFixture(wrapXML: "<wp:wrapNone/>", position: "page", verticalPosition: "margin"),
+            floatingPreviewFixture(wrapXML: "<wp:wrapSquare wrapText=\"bothSides\"/>",
+                                   position: "column", verticalPosition: "paragraph"),
+            floatingPreviewFixture(wrapXML: "<wp:wrapNone/>", rotation: " rot=\"5400000\""),
+            floatingPreviewFixture(wrapXML: "<wp:wrapNone/>", hidden: true)
+        ]
+        for package in unsupported {
+            let item = try #require(try package.imageCatalog().first)
+            #expect(!item.canEditPagePosition)
+            #expect(throws: OOXMLPackageError.unsafeDrawingEdit) {
+                try package.changingImagePosition(id: item.id, to: requested)
+            }
+        }
+        let header = try #require(try ordinary.imageCatalog().first { $0.placement == .headerInline })
+        #expect(!header.canEditPagePosition)
     }
 
     @Test("The image fixture remains importable by AppKit")

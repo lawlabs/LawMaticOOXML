@@ -176,6 +176,148 @@ struct OOXMLRunFormattingTests {
         #expect(OOXMLDocumentXML.editorParagraphTexts(reopened.string) == [value])
     }
 
+
+    @Test("An authored page break keeps its XML attributes and original style while both text slots format")
+    func pageBreakInsideRun() throws {
+        let left = "До & e\u{301} "
+        let right = "😀 после "
+        let value = left + "\u{000C}" + right
+        let source = try package(body: """
+        <x:p xmlns:x="\(wmlURI)" xmlns:other="\(wmlURI)">
+          <x:bookmarkStart x:id="7" x:name="near"/>
+          <x:r x:rsidR="000A000B"><!--before-rpr--><x:rPr><x:i/><x:sz x:val="24"/></x:rPr><x:t xml:space="preserve">До &amp; e\u{301} </x:t><!--near-break--><x:br other:type="page" x:clear="all" ext:opaque="retained"/><x:t xml:space="preserve">\(right)</x:t></x:r>
+          <x:bookmarkEnd x:id="7"/>
+        </x:p>
+        <w:p><w:r><w:rPr><ext:keep/></w:rPr><w:t>Neighbor</w:t></w:r></w:p>
+        """)
+        let initial = NSAttributedString(string: value + "\nNeighbor\n", attributes: [.font: regular])
+        let snapshot = OOXMLEditorSnapshot(attributedString: initial)
+        #expect(try source.applying(original: snapshot, edited: snapshot) == source.originalData)
+        for selection in ["До", "после", "e\u{301} \u{000C}😀", value] {
+            let range = (value as NSString).range(of: selection)
+            #expect(range.location != NSNotFound)
+            let edited = NSMutableAttributedString(attributedString: initial)
+            edited.addAttribute(.font, value: bold, range: range)
+            let result = try save(source, original: initial, edited: edited)
+            let xml = try #require(result.parts[OOXMLPackage.mainDocumentPath])
+            let paragraphs = try nodes(in: result, xpath: "//*[local-name()='body']/*[local-name()='p']")
+            let first = try #require(paragraphs.first)
+            let runs = first.elements(forLocalName: "r", uri: wmlURI)
+            let breaks = runs.flatMap { $0.elements(forLocalName: "br", uri: wmlURI) }
+            let pageBreak = try #require(breaks.first)
+            #expect(breaks.count == 1)
+            #expect(pageBreak.attribute(forLocalName: "type", uri: wmlURI)?.stringValue == "page")
+            #expect(pageBreak.attribute(forLocalName: "clear", uri: wmlURI)?.stringValue == "all")
+            #expect(pageBreak.attribute(forLocalName: "opaque", uri: "urn:lawmatic:test:unknown")?.stringValue == "retained")
+            #expect(first.xmlString.components(separatedBy: "<!--near-break-->").count == 2)
+            #expect(first.xmlString.components(separatedBy: "<!--before-rpr-->").count == 2)
+            #expect(runs.first?.children?.first?.kind == .comment)
+            let breakRun = try #require(pageBreak.parent as? XMLElement)
+            let breakProperties = try #require(breakRun.elements(forLocalName: "rPr", uri: wmlURI).first)
+            #expect(breakProperties.elements(forLocalName: "b", uri: wmlURI).isEmpty)
+            #expect(breakProperties.elements(forLocalName: "i", uri: wmlURI).count == 1)
+            #expect(breakProperties.elements(forLocalName: "sz", uri: wmlURI).first?
+                .attribute(forLocalName: "val", uri: wmlURI)?.stringValue == "24")
+            #expect(runs.allSatisfy { $0.attribute(forLocalName: "rsidR", uri: wmlURI)?.stringValue == "000A000B" })
+            #expect(first.elements(forLocalName: "bookmarkStart", uri: wmlURI).count == 1)
+            #expect(first.elements(forLocalName: "bookmarkEnd", uri: wmlURI).count == 1)
+            let expected = OOXMLDocumentXML.removingSpecialCharacters(from: selection)
+            let styled = runs.filter { run in
+                run.elements(forLocalName: "rPr", uri: wmlURI).first?
+                    .elements(forLocalName: "b", uri: wmlURI).first?
+                    .attribute(forLocalName: "val", uri: wmlURI)?.stringValue == "1"
+            }.flatMap { $0.elements(forLocalName: "t", uri: wmlURI) }
+            #expect(styled.compactMap(\.stringValue).joined().utf16.elementsEqual(expected.utf16))
+            #expect(styled.allSatisfy { $0.attribute(forName: "xml:space")?.stringValue == "preserve" })
+            #expect(try OOXMLDocumentXML(data: xml).paragraphTexts.joined(separator: "\n")
+                .utf16.elementsEqual((value + "\nNeighbor").utf16))
+            #expect(paragraphs.last?.xmlString.contains("<ext:keep") == true)
+            #expect(result.parts.filter { $0.key != OOXMLPackage.mainDocumentPath }
+                == source.parts.filter { $0.key != OOXMLPackage.mainDocumentPath })
+        }
+    }
+
+    @Test("A hard break at the end of a text run stays last and keeps inherited bold")
+    func pageBreakAtRunEnd() throws {
+        let source = try package(body: """
+        <w:p><w:r><w:rPr><w:rStyle w:val="InheritedBold"/></w:rPr><w:t>AB</w:t><w:t>CD</w:t><w:br w:type="page"/></w:r></w:p>
+        """)
+        let initial = NSAttributedString(string: "ABCD\u{000C}\n", attributes: [.font: bold])
+        let edited = NSMutableAttributedString(attributedString: initial)
+        edited.addAttribute(.font, value: regular, range: NSRange(location: 0, length: 5))
+        let result = try save(source, original: initial, edited: edited)
+        let runs = try nodes(in: result, xpath: "//*[local-name()='p']/*[local-name()='r']")
+        #expect(runs.count == 2)
+        let styled = try #require(runs.first)
+        #expect(styled.elements(forLocalName: "t", uri: wmlURI).compactMap(\.stringValue) == ["AB", "CD"])
+        #expect(styled.elements(forLocalName: "rPr", uri: wmlURI).first?.elements(forLocalName: "b", uri: wmlURI)
+            .first?.attribute(forLocalName: "val", uri: wmlURI)?.stringValue == "0")
+        let untouched = try #require(runs.last)
+        #expect(untouched.elements(forLocalName: "br", uri: wmlURI).count == 1)
+        #expect(untouched.elements(forLocalName: "rPr", uri: wmlURI).first?.elements(forLocalName: "b", uri: wmlURI).isEmpty == true)
+    }
+
+    @Test("A hard break cannot legalize other protected content or a text change in its run")
+    func mixedPageBreakGuards() throws {
+        for extra in ["<w:tab/>", "<w:br/>", "<w:br w:type=\"column\"/>", "<w:fldChar w:fldCharType=\"begin\"/>",
+                      "<ext:keep ext:id=\"2\"/>", "<w:lastRenderedPageBreak/>", "<w:drawing/>"] {
+            let source = try package(body: """
+            <w:p><w:r><w:t>AB</w:t>\(extra)<w:br w:type="page"/><w:t>CD</w:t></w:r></w:p>
+            """)
+            let xml = try #require(source.parts[OOXMLPackage.mainDocumentPath])
+            let value = try #require(OOXMLDocumentXML(data: xml).paragraphTexts.first)
+            let initial = NSAttributedString(string: value + "\n", attributes: [.font: regular])
+            let edited = NSMutableAttributedString(attributedString: initial)
+            edited.addAttribute(.font, value: bold, range: (value as NSString).range(of: "CD"))
+            #expect(throws: OOXMLPackageError.unsafeRunFormatting) {
+                try save(source, original: initial, edited: edited)
+            }
+        }
+        for rPr in ["<w:rPr><w:rPrChange w:id=\"2\" w:author=\"test\"><w:rPr/></w:rPrChange></w:rPr>",
+                    "<w:rPr><ext:keep ext:id=\"2\"/></w:rPr>",
+                    "<w:rPr><w:b xmlns:w=\"urn:foreign\">opaque</w:b></w:rPr>",
+                    "<w:rPr xmlns:w=\"urn:foreign\"/>"] {
+            let source = try package(body: """
+            <w:p><w:r>\(rPr)<w:t>AB</w:t><w:br w:type="page"/><w:t>CD</w:t></w:r></w:p>
+            """)
+            let initial = NSAttributedString(string: "AB\u{000C}CD\n", attributes: [.font: regular])
+            let edited = NSMutableAttributedString(attributedString: initial)
+            edited.addAttribute(.font, value: bold, range: NSRange(location: 3, length: 2))
+            #expect(throws: OOXMLPackageError.unsafeRunFormatting) {
+                try save(source, original: initial, edited: edited)
+            }
+        }
+        let source = try package(body: """
+        <w:p><w:r><w:t>AB</w:t><w:br w:type="page"/><w:t>CD</w:t></w:r></w:p>
+        """)
+        let initial = NSAttributedString(string: "AB\u{000C}CD\n", attributes: [.font: regular])
+        let edited = NSMutableAttributedString(string: "AB-\u{000C}CD\n", attributes: [.font: regular])
+        edited.addAttribute(.font, value: bold, range: NSRange(location: 4, length: 2))
+        #expect(throws: OOXMLPackageError.unsafeRunFormatting) {
+            try save(source, original: initial, edited: edited)
+        }
+    }
+
+    @Test("Formatting cannot split a grapheme across two text slots of a break run")
+    func mixedPageBreakGraphemeBoundary() throws {
+        let source = try package(body: """
+        <w:p><w:r><w:br w:type="page"/><w:t>e</w:t><w:t>&#x301;😀</w:t></w:r></w:p>
+        """)
+        let initial = NSAttributedString(string: "\u{000C}e\u{301}😀\n", attributes: [.font: regular])
+        for badRange in [NSRange(location: 1, length: 1), NSRange(location: 4, length: 1)] {
+            let altered = NSMutableAttributedString(attributedString: initial)
+            altered.addAttribute(.font, value: bold, range: badRange)
+            #expect(throws: OOXMLPackageError.unsafeRunFormatting) {
+                try save(source, original: initial, edited: altered)
+            }
+        }
+        let safe = NSMutableAttributedString(attributedString: initial)
+        safe.addAttribute(.font, value: bold, range: NSRange(location: 1, length: 2))
+        let result = try save(source, original: initial, edited: safe)
+        let xml = try #require(result.parts[OOXMLPackage.mainDocumentPath])
+        #expect(try OOXMLDocumentXML(data: xml).paragraphTexts.first?.utf16.elementsEqual("\u{000C}e\u{301}😀".utf16) == true)
+    }
+
     private func save(
         _ source: OOXMLPackage, original: NSAttributedString, edited: NSAttributedString
     ) throws -> OOXMLPackage {

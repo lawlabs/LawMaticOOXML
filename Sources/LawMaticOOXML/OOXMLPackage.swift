@@ -154,38 +154,43 @@ public struct OOXMLPackage: @unchecked Sendable {
 
         for insertion in insertions.reversed() {
             let image = images[insertion.imageIndex]
-            let attachment = NSTextAttachment()
-            switch image.placement {
-            case .inline:
-                attachment.image = image.image ?? Self.imagePlaceholder(for: image)
+            let value: NSMutableAttributedString
+            if image.placement == .inline {
+                let attachment = NSTextAttachment()
+                attachment.image = image.editorInlineImage ?? Self.imagePlaceholder(for: image)
                 attachment.bounds = CGRect(
-                    x: 0,
-                    y: 0,
-                    width: max(1, image.widthPoints),
-                    height: max(1, image.heightPoints)
+                    x: 0, y: 0, width: max(1, image.widthPoints), height: max(1, image.heightPoints)
                 )
-            default:
-                // The page overlay displays floating objects. The tiny protected
-                // attachment keeps their anchor stable inside the text model.
-                attachment.bounds = CGRect(x: 0, y: 0, width: 0.1, height: 0.1)
+                value = NSMutableAttributedString(attachment: attachment)
+            } else {
+                // AppKit reserves a minimum width for even an empty attachment.
+                // A plain U+FFFC has zero advance and still preserves the
+                // canonical character and identity used for OOXML mapping.
+                value = NSMutableAttributedString(string: OOXMLImageCatalog.objectCharacter)
             }
-            let value = NSMutableAttributedString(attachment: attachment)
             // AppKit omits the drawing but retains the paragraph terminator and
             // its style. An image-only paragraph therefore needs to inherit the
             // attributes at its insertion point; otherwise TextKit lays a right-
             // or center-aligned Word image out as a default left-aligned object.
             if mutable.length > 0 {
                 let attributeLocation = min(insertion.baseLocation, mutable.length - 1)
-                value.addAttributes(
-                    mutable.attributes(at: attributeLocation, effectiveRange: nil),
-                    range: NSRange(location: 0, length: value.length)
-                )
+                var attributes = mutable.attributes(at: attributeLocation, effectiveRange: nil)
+                // Two drawings can share the same logical text location.
+                // Neither the neighboring attachment nor its private anchor
+                // flag may replace this attachment's own identity or image.
+                attributes.removeValue(forKey: .attachment)
+                attributes.removeValue(forKey: .ooxmlDrawingID)
+                attributes.removeValue(forKey: .ooxmlFloatingAnchor)
+                value.addAttributes(attributes, range: NSRange(location: 0, length: value.length))
             }
             value.addAttribute(
                 .ooxmlDrawingID,
                 value: image.id,
                 range: NSRange(location: 0, length: value.length)
             )
+            if image.placement == .floating {
+                value.addAttribute(.ooxmlFloatingAnchor, value: true, range: NSRange(location: 0, length: value.length))
+            }
             mutable.insert(value, at: min(insertion.baseLocation, mutable.length))
         }
 
@@ -315,7 +320,7 @@ public struct OOXMLPackage: @unchecked Sendable {
             throw OOXMLPackageError.missingMainDocument
         }
 
-        let document = try OOXMLDocumentXML(data: mainData)
+        let document = try OOXMLDocumentXML(data: mainData, preparingForEdit: true)
         var updatedParts = parts
         updatedParts[Self.mainDocumentPath] = try document.applying(original: original, edited: edited)
         try Self.materializeNumberingDefinitions(
@@ -336,7 +341,7 @@ public struct OOXMLPackage: @unchecked Sendable {
         guard let mainData = parts[Self.mainDocumentPath] else {
             throw OOXMLPackageError.missingMainDocument
         }
-        let document = try OOXMLDocumentXML(data: mainData)
+        let document = try OOXMLDocumentXML(data: mainData, preparingForEdit: true)
         _ = try document.applying(original: original, edited: edited)
     }
 
@@ -386,7 +391,9 @@ public struct OOXMLPackage: @unchecked Sendable {
         NSColor.separatorColor.setStroke()
         NSBezierPath(rect: NSRect(origin: .zero, size: size)).stroke()
         let title = descriptor.name ?? "Изображение"
-        let text = "🖼  \(title)\n\(Int(descriptor.widthPoints)) × \(Int(descriptor.heightPoints)) pt"
+        let text = descriptor.hasUnsupportedInlineCrop
+            ? "🖼  \(title)\nОбрезка не показана"
+            : "🖼  \(title)\n\(Int(descriptor.widthPoints)) × \(Int(descriptor.heightPoints)) pt"
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 11),
             .foregroundColor: NSColor.secondaryLabelColor

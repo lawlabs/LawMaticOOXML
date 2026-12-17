@@ -408,7 +408,7 @@ extension OOXMLPackage {
                     heightPoints: height?.lmTableTwips("val"),
                     heightRule: rule,
                     preventsPageBreak: properties?.lmTableChild("cantSplit")?.lmTableOnOffEnabled ?? false,
-                    repeatsAsHeader: properties?.lmTableChild("tblHeader")?.lmTableOnOffEnabled ?? false
+                    repeatsAsHeader: row.lmRepeatingTableHeader
                 )
             }
             tables.append(OOXMLTableDescriptor(
@@ -451,11 +451,22 @@ extension OOXMLPackage {
         atEditorUTF16Location location: Int,
         editorText: String
     ) throws -> Data {
+        try insertingTableWithTarget(rows: rows, columns: columns,
+            atEditorUTF16Location: location, editorText: editorText).data
+    }
+
+    /// The new table identity is taken from the same post-edit XML traversal
+    /// used by tableCatalog, not inferred from a previously selected index.
+    /// Nested tables are not addressable by the top-level editor catalog.
+    public func insertingTableWithTarget(
+        rows: Int, columns: Int, atEditorUTF16Location location: Int, editorText: String
+    ) throws -> (data: Data, tableID: String?) {
         guard (1...63).contains(rows), (1...63).contains(columns),
               let data = parts[Self.mainDocumentPath] else {
             throw OOXMLPackageError.unsafeStructuralParagraphEdit
         }
         let document = try XMLDocument(data: data, options: [.nodePreserveAll])
+        try OOXMLDocumentXML.materializeLiteralSpaceNodes(in: document)
         let paragraphs = try document.nodes(
             forXPath: "//*[local-name()='body']//*[local-name()='p']"
         ).compactMap { $0 as? XMLElement }
@@ -491,9 +502,13 @@ extension OOXMLPackage {
         )
         parent.insertChild(table, at: anchorIndex + (offsetInParagraph == 0 ? 0 : 1))
 
+        let visibleTables = try document.nodes(
+            forXPath: "//*[local-name()='body']//*[local-name()='tbl' and not(ancestor::*[local-name()='tbl'])]"
+        )
+        let tableID = visibleTables.firstIndex(where: { $0 === table }).map { "table-\($0)" }
         var updatedParts = parts
         updatedParts[Self.mainDocumentPath] = document.xmlData(options: [.nodePreserveAll])
-        return try Self.createArchive(parts: updatedParts)
+        return (try Self.createArchive(parts: updatedParts), tableID)
     }
 
     /// Performs a structural edit directly on `word/document.xml`. The first
@@ -512,6 +527,7 @@ extension OOXMLPackage {
             throw OOXMLPackageError.unsupportedTableStructureEdit
         }
         let document = try XMLDocument(data: data, options: [.nodePreserveAll])
+        try OOXMLDocumentXML.materializeLiteralSpaceNodes(in: document)
         let tables = try document.nodes(
             forXPath: "//*[local-name()='body']//*[local-name()='tbl' and not(ancestor::*[local-name()='tbl'])]"
         ).compactMap { $0 as? XMLElement }
@@ -609,12 +625,17 @@ extension OOXMLPackage {
                 return (cell, start..<end)
             }
         }
-        func emptyRow(copying template: XMLElement) -> XMLElement {
+        func emptyRow(copying template: XMLElement, repeatsAsHeader: Bool) -> XMLElement {
             let newRow = XMLElement(name: "w:tr")
-            if let properties = template.lmTableChild("trPr")?.copy() as? XMLElement {
-                // A newly inserted body row must not silently become another
-                // repeating header merely because it copied the first row.
-                properties.lmRemoveTableChildren(named: ["tblHeader"])
+            if let original = template.lmWordRowProperties, let properties = original.copy() as? XMLElement {
+                if !repeatsAsHeader {
+                    // Match in the live XML tree; a detached clone may not
+                    // resolve prefixes declared only on the document root.
+                    for (index, node) in (original.children ?? []).enumerated().reversed()
+                    where node.lmTableLocalName == "tblHeader" && node.uri == template.uri {
+                        properties.removeChild(at: index)
+                    }
+                }
                 newRow.addChild(properties)
             }
             for item in cellRanges(in: template) {
@@ -642,8 +663,12 @@ extension OOXMLPackage {
             guard let childIndex = table.children?.firstIndex(where: { $0 === rows[row] }) else {
                 throw OOXMLPackageError.unsupportedTableStructureEdit
             }
+            // Word extends the repeating group when inserting relative to
+            // an effective header row, including below the last header.
+            // A marked row after a gap is not part of that group.
+            let headerCount = rows.prefix(while: \.lmRepeatingTableHeader).count
             table.insertChild(
-                emptyRow(copying: rows[row]),
+                emptyRow(copying: rows[row], repeatsAsHeader: row < headerCount),
                 at: childIndex + (insertionRow > row ? 1 : 0)
             )
         case .deleteRow:
@@ -765,6 +790,7 @@ extension OOXMLPackage {
             throw OOXMLPackageError.unsupportedTableStructureEdit
         }
         let document = try XMLDocument(data: data, options: [.nodePreserveAll])
+        try OOXMLDocumentXML.materializeLiteralSpaceNodes(in: document)
         let tables = try document.nodes(
             forXPath: "//*[local-name()='body']//*[local-name()='tbl' and not(ancestor::*[local-name()='tbl'])]"
         ).compactMap { $0 as? XMLElement }
@@ -833,6 +859,7 @@ extension OOXMLPackage {
             throw OOXMLPackageError.unsupportedTableStructureEdit
         }
         let document = try XMLDocument(data: data, options: [.nodePreserveAll])
+        try OOXMLDocumentXML.materializeLiteralSpaceNodes(in: document)
         let tables = try document.nodes(
             forXPath: "//*[local-name()='body']//*[local-name()='tbl' and not(ancestor::*[local-name()='tbl'])]"
         ).compactMap { $0 as? XMLElement }
@@ -980,6 +1007,7 @@ extension OOXMLPackage {
             throw OOXMLPackageError.unsupportedTableStructureEdit
         }
         let document = try XMLDocument(data: data, options: [.nodePreserveAll])
+        try OOXMLDocumentXML.materializeLiteralSpaceNodes(in: document)
         let tables = try document.nodes(
             forXPath: "//*[local-name()='body']//*[local-name()='tbl' and not(ancestor::*[local-name()='tbl'])]"
         ).compactMap { $0 as? XMLElement }
@@ -1450,6 +1478,22 @@ private extension XMLNode {
 private extension XMLElement {
     func lmTableChild(_ localName: String) -> XMLElement? {
         children?.compactMap { $0 as? XMLElement }.first { $0.lmTableLocalName == localName }
+    }
+
+    var lmWordRowProperties: XMLElement? {
+        guard lmTableLocalName == "tr", let namespace = uri,
+              namespace == "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                || namespace == "http://purl.oclc.org/ooxml/wordprocessingml/main" else { return nil }
+        return elements(forLocalName: "trPr", uri: namespace).first
+    }
+
+    var lmRepeatingTableHeader: Bool {
+        guard let namespace = uri, let flag = lmWordRowProperties?
+            .elements(forLocalName: "tblHeader", uri: namespace).first else { return false }
+        switch flag.attribute(forLocalName: "val", uri: namespace)?.stringValue {
+        case nil, "on", "1", "true": return true
+        default: return false
+        }
     }
 
     func lmTableAttribute(_ localName: String) -> String? {

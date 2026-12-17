@@ -42,8 +42,36 @@ struct OOXMLDocumentXML {
     private let document: XMLDocument
     private let paragraphs: [Paragraph]
 
-    init(data: Data) throws {
+    static func literalWordText(in element: XMLElement) -> String {
+        element.wordTextPreservingLiteralSpaces
+    }
+
+    /// Foundation can parse a whitespace-only preserved Word text leaf
+    /// into a latent raw XML value. Once a nearby run or table mutates, the
+    /// document serializer may discard that value despite xml:space.
+    /// Before edits only, make these known literal-space leaves explicit.
+    static func materializeLiteralSpaceNodes(in document: XMLDocument) throws {
+        for node in try document.nodes(forXPath: "//*[local-name()='body']//*[local-name()='t' and not(*)]") {
+            guard let source = node as? XMLElement, source.childCount == 0,
+                  let namespace = source.uri,
+                  namespace == "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                    || namespace == "http://purl.oclc.org/ooxml/wordprocessingml/main",
+                  let name = source.name, let parent = source.parent as? XMLElement,
+                  let index = parent.indexOfChildIdentical(to: source) else { continue }
+            let value = source.wordTextPreservingLiteralSpaces
+            guard !value.isEmpty else { continue }
+            // Assigning stringValue on the parsed element can append a second
+            // copy of the latent literal. Replace this leaf, not its run.
+            let explicit = XMLElement(name: name, stringValue: value)
+            explicit.namespaces = source.namespaces?.compactMap { $0.copy() as? XMLNode }
+            explicit.attributes = source.attributes?.compactMap { $0.copy() as? XMLNode }
+            parent.replaceChild(at: index, with: explicit)
+        }
+    }
+
+    init(data: Data, preparingForEdit: Bool = false) throws {
         document = try XMLDocument(data: data, options: [.nodePreserveAll])
+        if preparingForEdit { try Self.materializeLiteralSpaceNodes(in: document) }
         let nodes = try document.nodes(forXPath: "//*[local-name()='body']//*[local-name()='p']")
         paragraphs = nodes.compactMap { node in
             guard let paragraphElement = node as? XMLElement else { return nil }
@@ -210,7 +238,7 @@ struct OOXMLDocumentXML {
                 }
             }
 
-            for (slotIndex, slot) in paragraph.slots.enumerated() {
+            let updates = try paragraph.slots.enumerated().map { slotIndex, slot in
                 let value = slotTexts[slotIndex]
                 let unchanged = Self.sameUTF16(slot.originalText, value)
                 let pieces = try Self.formattingPieces(
@@ -222,12 +250,31 @@ struct OOXMLDocumentXML {
                     edited: edited,
                     unchanged: unchanged
                 )
-                if pieces.contains(where: { !$0.change.isEmpty }) {
-                    try Self.applyFormatting(pieces, text: value, to: slot, in: paragraph)
-                } else if !unchanged {
-                    slot.element.stringValue = value
-                    slot.element.setXMLSpacePreserveIfNeeded(for: value)
+                return SlotUpdate(slot: slot, text: value, unchanged: unchanged, pieces: pieces)
+            }
+            // All text slots of a mixed run must be mapped before any of its
+            // original DOM nodes move. A per-slot split can detach later slots.
+            let mixedRunIDs = Set(updates.compactMap { update -> ObjectIdentifier? in
+                guard update.changesFormatting, let run = update.slot.run,
+                      run.children?.contains(where: { node in
+                          (node as? XMLElement).map(Self.isAuthoredPageBreak) ?? false
+                      }) == true else { return nil }
+                return ObjectIdentifier(run)
+            })
+            var mixedUpdates: [ObjectIdentifier: [SlotUpdate]] = [:]
+            for update in updates {
+                let slot = update.slot
+                if let run = slot.run, mixedRunIDs.contains(ObjectIdentifier(run)) {
+                    mixedUpdates[ObjectIdentifier(run), default: []].append(update)
+                } else if update.changesFormatting {
+                    try Self.applyFormatting(update.pieces, text: update.text, to: slot, in: paragraph)
+                } else if !update.unchanged {
+                    slot.element.stringValue = update.text
+                    slot.element.setXMLSpacePreserveIfNeeded(for: update.text)
                 }
+            }
+            for group in mixedUpdates.values {
+                try Self.applyFormattingAroundPageBreak(group, in: paragraph)
             }
 
             if let editedStyle = edited.paragraphStyle(at: index),
@@ -261,6 +308,15 @@ struct OOXMLDocumentXML {
     private struct FormattingPiece {
         var length: Int
         let change: OOXMLRunStyleChange
+    }
+
+    private struct SlotUpdate {
+        let slot: TextSlot
+        let text: String
+        let unchanged: Bool
+        let pieces: [FormattingPiece]
+
+        var changesFormatting: Bool { pieces.contains { !$0.change.isEmpty } }
     }
 
     /// The imported projection can split a single Word run many times. A
@@ -380,6 +436,162 @@ struct OOXMLDocumentXML {
         for (offset, replacement) in replacements.enumerated() {
             paragraph.element.insertChild(replacement, at: index + offset)
         }
+    }
+
+    /// One conservative exception to the plain-run writer: an authored page
+    /// break can stay with the original properties while adjacent text gets
+    /// independently formatted. Never restructure tabs, other controls,
+    /// fields, revisions, or drawing runs through this path.
+    private static func applyFormattingAroundPageBreak(
+        _ updates: [SlotUpdate], in paragraph: Paragraph
+    ) throws {
+        guard let first = updates.first, let run = first.slot.run,
+              run.parent === paragraph.element,
+              let name = run.name, let colon = name.firstIndex(of: ":"),
+              let namespace = wordNamespace(of: run),
+              updates.allSatisfy(\.unchanged),
+              let index = paragraph.element.indexOfChildIdentical(to: run) else {
+            throw OOXMLPackageError.unsafeRunFormatting
+        }
+        let prefix = String(name[..<colon])
+        let children = (run.children ?? []).compactMap { $0 as? XMLElement }
+        let properties = children.first { $0.localElementName == "rPr" }
+        let safeRunAttributes: Set<String> = ["\(prefix):rsidR", "\(prefix):rsidRPr", "\(prefix):rsidDel"]
+        guard (run.attributes ?? []).allSatisfy({
+                  safeRunAttributes.contains($0.name ?? "") && namespaceURI(of: $0, in: run) == namespace
+              }),
+              (run.children ?? []).allSatisfy({ node in
+                  node.kind == .element || node.kind == .comment
+                      || (node.kind == .text && node.stringValue?.allSatisfy(\.isWhitespace) == true)
+              }),
+              properties.map({
+                  children.first === $0 && $0.name == "\(prefix):rPr" && wordNamespace(of: $0) == namespace
+              }) ?? true,
+              (properties?.attributes ?? []).isEmpty,
+              (properties?.children ?? []).allSatisfy({ node in
+                  if node.kind == .text { return node.stringValue?.allSatisfy(\.isWhitespace) == true }
+                  return (node as? XMLElement).map {
+                      OOXMLRunStyleChange.canCopyRunProperty($0, prefix: prefix, namespace: namespace)
+                  } ?? false
+              }) else { throw OOXMLPackageError.unsafeRunFormatting }
+
+        let byElement = Dictionary(uniqueKeysWithValues: updates.map { (ObjectIdentifier($0.slot.element), $0) })
+        let content = children.filter { $0 !== properties }
+        guard content.allSatisfy({ node in
+            guard wordNamespace(of: node) == namespace else { return false }
+            if isAuthoredPageBreak(node) { return true }
+            return node.localElementName == "t" && byElement[ObjectIdentifier(node)] != nil
+                && (node.attributes ?? []).allSatisfy { $0.name == "xml:space" }
+                && (node.children ?? []).allSatisfy { $0.kind == .text }
+        }), content.contains(where: isAuthoredPageBreak) else {
+            throw OOXMLPackageError.unsafeRunFormatting
+        }
+
+        let plain = paragraph.text as NSString
+        let leadingBreaks = content.prefix(while: isAuthoredPageBreak).count
+        var position = first.slot.logicalOffsetUTF16 - leadingBreaks
+        let unchanged = OOXMLRunStyleChange(from: .init(), to: .init())
+        var fragments: [(change: OOXMLRunStyleChange, nodes: [XMLNode])] = []
+        var interstitial: [XMLNode] = []
+        var beforeProperties: [XMLNode] = []
+        func isComposedBoundary(_ offset: Int) -> Bool {
+            offset == plain.length || (offset >= 0 && offset < plain.length
+                && plain.rangeOfComposedCharacterSequence(at: offset).location == offset)
+        }
+        func appendFragment(_ node: XMLNode, change: OOXMLRunStyleChange, length: Int) throws {
+            if (fragments.last?.change ?? unchanged) != change && !isComposedBoundary(position) {
+                throw OOXMLPackageError.unsafeRunFormatting
+            }
+            if fragments.last?.change != change {
+                fragments.append((change, []))
+            }
+            fragments[fragments.count - 1].nodes.append(contentsOf: interstitial)
+            interstitial.removeAll(keepingCapacity: true)
+            fragments[fragments.count - 1].nodes.append(node)
+            position += length
+        }
+
+        for node in run.children ?? [] {
+            if node === properties {
+                beforeProperties = interstitial
+                interstitial.removeAll(keepingCapacity: true)
+                continue
+            }
+            guard let element = node as? XMLElement else {
+                // Preserve comments and indentation, without manufacturing a
+                // separate text run for XML-only whitespace.
+                interstitial.append(node)
+                continue
+            }
+            if isAuthoredPageBreak(element) {
+                try appendFragment(element, change: unchanged, length: 1)
+                continue
+            }
+            guard let update = byElement[ObjectIdentifier(element)],
+                  update.slot.logicalOffsetUTF16 == position else {
+                throw OOXMLPackageError.unsafeRunFormatting
+            }
+            let value = update.text as NSString
+            if !update.changesFormatting || update.pieces.count == 1 {
+                try appendFragment(element, change: update.pieces.first?.change ?? unchanged, length: value.length)
+                continue
+            }
+            var cursor = 0
+            for piece in update.pieces {
+                let end = cursor + piece.length
+                guard end <= value.length, (end == value.length || isComposedBoundary(position + piece.length)),
+                      let copy = element.copy() as? XMLElement else {
+                    throw OOXMLPackageError.unsafeRunFormatting
+                }
+                let text = value.substring(with: NSRange(location: cursor, length: piece.length))
+                copy.stringValue = text
+                if !copy.xmlSpaceIsPreserved { copy.setXMLSpacePreserveIfNeeded(for: text) }
+                try appendFragment(copy, change: piece.change, length: piece.length)
+                cursor = end
+            }
+            guard cursor == value.length else { throw OOXMLPackageError.unsafeRunFormatting }
+        }
+        guard !fragments.isEmpty, (fragments.last?.change == unchanged || isComposedBoundary(position)),
+              let shell = run.copy() as? XMLElement else { throw OOXMLPackageError.unsafeRunFormatting }
+        fragments[fragments.count - 1].nodes.append(contentsOf: interstitial)
+        for child in shell.children ?? [] where child.name != "\(prefix):rPr" { child.detach() }
+
+        let replacements = try fragments.map { fragment -> XMLElement in
+            guard let replacement = shell.copy() as? XMLElement else { throw OOXMLPackageError.unsafeRunFormatting }
+            fragment.change.apply(to: replacement, prefix: prefix)
+            return replacement
+        }
+        // Move each original marker exactly once. Its position, attributes and
+        // run properties remain intact, even when both neighbouring spans vary.
+        for (replacement, fragment) in zip(replacements, fragments) {
+            for node in fragment.nodes {
+                node.detach()
+                replacement.addChild(node)
+            }
+        }
+        for node in beforeProperties.reversed() {
+            node.detach()
+            replacements[0].insertChild(node, at: 0)
+        }
+        run.detach()
+        for (offset, replacement) in replacements.enumerated() {
+            paragraph.element.insertChild(replacement, at: index + offset)
+        }
+    }
+
+    fileprivate static func namespaceURI(of node: XMLNode, in element: XMLElement) -> String? {
+        node.uri ?? element.resolveNamespace(forName: node.name ?? "")?.stringValue
+    }
+
+    private static func wordNamespace(of element: XMLElement) -> String? {
+        let namespace = namespaceURI(of: element, in: element)
+        return namespace == "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            || namespace == "http://purl.oclc.org/ooxml/wordprocessingml/main" ? namespace : nil
+    }
+
+    private static func isAuthoredPageBreak(_ element: XMLElement) -> Bool {
+        guard element.localElementName == "br", let namespace = wordNamespace(of: element) else { return false }
+        return element.attribute(forLocalName: "type", uri: namespace)?.stringValue == "page"
     }
 
     private static func differsOnlyByNumbering(
@@ -581,7 +793,7 @@ struct OOXMLDocumentXML {
         case "tab":
             return "\t"
         case "br":
-            return element.attribute(forName: "w:type")?.stringValue == "page" ? "\u{000C}" : "\u{2028}"
+            return isAuthoredPageBreak(element) ? "\u{000C}" : "\u{2028}"
         case "cr":
             return "\u{2028}"
         default:
@@ -679,6 +891,22 @@ private struct OOXMLRunStyleChange: Equatable {
         "position", "sz", "szCs", "highlight", "u", "effect", "bdr", "shd", "fitText", "vertAlign", "rtl", "cs",
         "em", "lang", "eastAsianLayout", "specVanish", "oMath", "rPrChange"
     ]
+
+    fileprivate static func canCopyRunProperty(
+        _ property: XMLElement, prefix: String, namespace: String
+    ) -> Bool {
+        guard let local = property.localElementName, local != "rPrChange",
+              property.name == "\(prefix):\(local)", propertyOrder.contains(local),
+              OOXMLDocumentXML.namespaceURI(of: property, in: property) == namespace else { return false }
+        // An ordinary run property is a leaf. Unknown markup inside rPr
+        // might have an identity or revision relationship: never duplicate it.
+        return (property.children ?? []).allSatisfy {
+            $0.kind == .text && $0.stringValue?.allSatisfy(\.isWhitespace) == true
+        } && (property.attributes ?? []).allSatisfy {
+            $0.name?.hasPrefix("\(prefix):") == true
+                && OOXMLDocumentXML.namespaceURI(of: $0, in: property) == namespace
+        }
+    }
 
     let bold: Bool?
     let italic: Bool?
@@ -877,35 +1105,29 @@ private extension XMLElement {
     }
 
     func apply(style: OOXMLEditorTextStyle) {
+        // Used for new runs only (for example, first text in an empty table
+        // cell). Append in schema order rather than UI property order.
         let properties = ensureChild(qualifiedName: "w:rPr", beforeOtherChildren: true)
-        properties.setToggle("b", enabled: style.isBold)
-        properties.setToggle("i", enabled: style.isItalic)
-        properties.setToggle("strike", enabled: style.isStruckThrough)
-
-        properties.removeDirectChildren(localName: "u")
-        if style.isUnderlined {
-            properties.ensureChild(qualifiedName: "w:u").setWordAttribute("val", value: "single")
-        }
-
-        properties.removeDirectChildren(localName: "color")
-        if let rgb = style.foregroundRGB {
-            properties.ensureChild(qualifiedName: "w:color").setWordAttribute("val", value: rgb)
-        }
-
-        properties.removeDirectChildren(localName: "sz")
-        properties.removeDirectChildren(localName: "szCs")
-        if let points = style.fontSize {
-            let halfPoints = String(Int((points * 2).rounded()))
-            properties.ensureChild(qualifiedName: "w:sz").setWordAttribute("val", value: halfPoints)
-            properties.ensureChild(qualifiedName: "w:szCs").setWordAttribute("val", value: halfPoints)
-        }
-
-        properties.removeDirectChildren(localName: "rFonts")
         if let name = style.fontName {
             let fonts = properties.ensureChild(qualifiedName: "w:rFonts")
             for attribute in ["ascii", "hAnsi", "cs"] {
                 fonts.setWordAttribute(attribute, value: name)
             }
+        }
+        properties.setToggle("b", enabled: style.isBold)
+        properties.setToggle("i", enabled: style.isItalic)
+        properties.setToggle("strike", enabled: style.isStruckThrough)
+
+        if let rgb = style.foregroundRGB {
+            properties.ensureChild(qualifiedName: "w:color").setWordAttribute("val", value: rgb)
+        }
+        if let points = style.fontSize {
+            let halfPoints = String(Int((points * 2).rounded()))
+            properties.ensureChild(qualifiedName: "w:sz").setWordAttribute("val", value: halfPoints)
+            properties.ensureChild(qualifiedName: "w:szCs").setWordAttribute("val", value: halfPoints)
+        }
+        if style.isUnderlined {
+            properties.ensureChild(qualifiedName: "w:u").setWordAttribute("val", value: "single")
         }
     }
 
@@ -968,6 +1190,25 @@ private extension XMLElement {
                     value: String(Int((stop.locationPoints * 20).rounded()))
                 )
                 tabs.addChild(tab)
+            }
+        }
+
+        // We generated these children above. Position just those five in
+        // schema order; leave inherited/opaque siblings and their contents
+        // intact. Without this, a newly typed paragraph could be reopened by
+        // AppKit yet fail Word's schema (for example jc before ind).
+        let regenerated = ["numPr", "tabs", "spacing", "ind", "jc"]
+            .compactMap { properties.elements(forName: "w:\($0)").first }
+        let order = OOXMLParagraphPropertyOrder.names
+        for element in regenerated { element.detach() }
+        for element in regenerated {
+            let rank = order.firstIndex(of: element.localElementName ?? "") ?? order.endIndex
+            if let next = properties.children?.compactMap({ $0 as? XMLElement }).first(where: {
+                (order.firstIndex(of: $0.localElementName ?? "") ?? order.endIndex) > rank
+            }) {
+                properties.insertChild(element, at: next.index)
+            } else {
+                properties.addChild(element)
             }
         }
     }
