@@ -15,6 +15,10 @@ public struct OOXMLHeaderFooterContent: @unchecked Sendable, Equatable, Identifi
     public let evenAndOddPagesEnabled: Bool
     /// The section's restart drives both variant parity and supported PAGE fields.
     public let sectionStartPageNumber: Int?
+    /// Common numbering across a verified two-section next-page layout;
+    /// absent for all other multi-section combinations.
+    public let linkedDocumentPageStart: Int?
+    public let linkedRestartsInSecondSection: Bool
     public let pageNumberRanges: [NSRange]
     /// Whether this story's projected text covers its vertical layout inputs.
     /// Opaque or inherited formatting keeps its existing preview without
@@ -55,6 +59,8 @@ public struct OOXMLHeaderFooterContent: @unchecked Sendable, Equatable, Identifi
             && lhs.titlePageEnabled == rhs.titlePageEnabled
             && lhs.evenAndOddPagesEnabled == rhs.evenAndOddPagesEnabled
             && lhs.sectionStartPageNumber == rhs.sectionStartPageNumber
+            && lhs.linkedDocumentPageStart == rhs.linkedDocumentPageStart
+            && lhs.linkedRestartsInSecondSection == rhs.linkedRestartsInSecondSection
             && lhs.pageNumberRanges == rhs.pageNumberRanges
             && lhs.canMeasureBodyReservation == rhs.canMeasureBodyReservation
             && lhs.attributedString.isEqual(to: rhs.attributedString)
@@ -84,6 +90,7 @@ extension OOXMLPackage {
         let sections = paragraphSections + (finalSection.map { [$0] } ?? [])
         let evenAndOddPagesEnabled = try headerFooterEvenAndOddEnabled()
 
+        let linkedNumbering = sections.count == 2 ? try? linkedDefaultHeaderFooterNumbering() : nil
         var inherited: [String: String] = [:]
         var result: [OOXMLHeaderFooterContent] = []
         for (sectionID, section) in sections.enumerated() {
@@ -108,7 +115,8 @@ extension OOXMLPackage {
                       let data = parts[sourcePath] else { continue }
                 let project = try Self.headerFooterAttributedString(
                     data,
-                    resolvePageFields: sections.count == 1 && Self.supportsPlainArabicPageNumber(section),
+                    resolvePageFields: (sections.count == 1 && Self.supportsPlainArabicPageNumber(section))
+                        || (linkedNumbering != nil && variant == .default),
                     hasStyles: parts["word/styles.xml"] != nil
                 )
                 result.append(OOXMLHeaderFooterContent(
@@ -120,6 +128,8 @@ extension OOXMLPackage {
                     titlePageEnabled: Self.headerFooterOnOff(section, child: "titlePg"),
                     evenAndOddPagesEnabled: evenAndOddPagesEnabled,
                     sectionStartPageNumber: Self.headerFooterPageStart(section),
+                    linkedDocumentPageStart: linkedNumbering?.start,
+                    linkedRestartsInSecondSection: linkedNumbering?.restarts ?? false,
                     pageNumberRanges: project.ranges,
                     canMeasureBodyReservation: project.canMeasure,
                     terminalBlankLine: project.terminalBlankLine

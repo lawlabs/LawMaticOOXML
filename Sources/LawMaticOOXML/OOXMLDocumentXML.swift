@@ -42,6 +42,10 @@ struct OOXMLDocumentXML {
     private let document: XMLDocument
     private let paragraphs: [Paragraph]
 
+    static func appendClipboardText(_ value: String, style: OOXMLEditorTextStyle, to paragraph: XMLElement) {
+        paragraph.addTextRun(value: value, style: style)
+    }
+
     static func literalWordText(in element: XMLElement) -> String {
         element.wordTextPreservingLiteralSpaces
     }

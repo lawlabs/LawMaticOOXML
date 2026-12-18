@@ -91,7 +91,13 @@ extension OOXMLPackage {
         _ text: String, for region: OOXMLHeaderFooterContent.Region,
         variant: OOXMLHeaderFooterContent.Variant = .default
     ) throws -> Data {
-        guard text.utf16.count <= 65_536,
+        guard Self.isValidPlainHeaderFooterText(text) else { throw OOXMLSimpleHeaderFooterError.invalidText }
+        let target = try SimpleStoryTarget(package: self, region: region, variant: variant)
+        return try settingPlainStoryText(text, target: target)
+    }
+
+    private static func isValidPlainHeaderFooterText(_ text: String) -> Bool {
+        text.utf16.count <= 65_536 &&
               text.unicodeScalars.allSatisfy({ scalar in
                   switch scalar.value {
                   case 0x0A: return true
@@ -100,17 +106,103 @@ extension OOXMLPackage {
                           && !(0x7f...0x9f).contains(scalar.value)
                   default: return false
                   }
-              }) else { throw OOXMLSimpleHeaderFooterError.invalidText }
+              })
+    }
 
-        let target = try SimpleStoryTarget(package: self, region: region, variant: variant)
+    private func settingPlainStoryText(_ text: String, target: SimpleStoryTarget) throws -> Data {
         if let source = target.story {
-            let story = try PlainStory(data: source.data, region: region, namespace: target.word)
+            let story = try PlainStory(data: source.data, region: target.region, namespace: target.word)
             if story.text.utf16.elementsEqual(text.utf16) { return originalData }
             let updated = try story.replacingText(with: text)
             return try dataByUpdatingParts(updating: [source.path: updated])
         }
         guard !text.isEmpty else { return originalData }
         return try dataByUpdatingParts(updating: target.creatingStory(text))
+    }
+}
+
+public enum OOXMLSectionStoryLinkError: LocalizedError, Equatable {
+    case unsupportedSections
+    case detachBeforeEditing
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedSections:
+            "Связь колонтитулов доступна для обычных страниц DOCX с двумя одноколоночными разделами, начинающимися на разных листах."
+        case .detachBeforeEditing:
+            "Чтобы изменить только этот раздел, сначала отключите связь с предыдущим."
+        }
+    }
+}
+
+public struct OOXMLDefaultSectionStoryState: Equatable, Sendable {
+    public let sectionIndex: Int
+    public let isLinkedToPrevious: Bool
+    /// nil means a genuine supported PAGE story. It can be copied without
+    /// flattening the field, but is not an ordinary text editing surface.
+    public let text: String?
+    public let documentStartPageNumber: Int
+    public let restartsInSecondSection: Bool
+}
+
+extension OOXMLPackage {
+    func linkedDefaultHeaderFooterNumbering() throws -> (start: Int, restarts: Bool) {
+        let main = try SimpleStoryTarget.Main(package: self, linkedSectionIndex: 0)
+        guard let start = main.linkedDocumentPageStart else { throw OOXMLSectionStoryLinkError.unsupportedSections }
+        return (start, main.linkedRestartsInSecondSection)
+    }
+
+    public func defaultSectionHeaderFooterState(
+        for region: OOXMLHeaderFooterContent.Region, sectionIndex: Int
+    ) throws -> OOXMLDefaultSectionStoryState {
+        let local = try SimpleStoryTarget(package: self, region: region, linkedSectionIndex: sectionIndex)
+        let previous = sectionIndex == 1
+            ? try SimpleStoryTarget(package: self, region: region, linkedSectionIndex: 0) : nil
+        let isLinked = sectionIndex == 1 && local.reference == nil
+        let effective = isLinked ? previous : local
+        let text: String?
+        if let effective { text = try effective.safeLinkText() }
+        else { text = "" }
+        if let previous, !isLinked {
+            // Expose the link switch only if Word's destination is supported
+            // as well. This never borrows a rich or explicitly shared story.
+            _ = try previous.safeLinkText()
+        }
+        guard let start = local.main.linkedDocumentPageStart else { throw OOXMLSectionStoryLinkError.unsupportedSections }
+        return .init(sectionIndex: sectionIndex, isLinkedToPrevious: isLinked,
+                     text: text, documentStartPageNumber: start,
+                     restartsInSecondSection: local.main.linkedRestartsInSecondSection)
+    }
+
+    public func settingDefaultSectionHeaderFooterText(
+        _ text: String, for region: OOXMLHeaderFooterContent.Region, sectionIndex: Int
+    ) throws -> Data {
+        guard Self.isValidPlainHeaderFooterText(text) else { throw OOXMLSimpleHeaderFooterError.invalidText }
+        let target = try SimpleStoryTarget(package: self, region: region, linkedSectionIndex: sectionIndex)
+        guard sectionIndex == 0 || target.reference != nil else { throw OOXMLSectionStoryLinkError.detachBeforeEditing }
+        return try settingPlainStoryText(text, target: target)
+    }
+
+    /// The implicit Word link is absence of the second section's reference.
+    /// Detach copies the current previous story into a new owned ZIP part.
+    /// Relink removes only the reference; the prior local part is retained
+    /// intact as unreferenced package data, rather than silently deleting it.
+    public func settingDefaultHeaderFooterLinkedToPrevious(
+        _ linked: Bool, for region: OOXMLHeaderFooterContent.Region
+    ) throws -> Data {
+        let previous = try SimpleStoryTarget(package: self, region: region, linkedSectionIndex: 0)
+        let current = try SimpleStoryTarget(package: self, region: region, linkedSectionIndex: 1)
+        _ = try previous.safeLinkText()
+        _ = try current.safeLinkText()
+        guard linked != (current.reference == nil) else { return originalData }
+        if linked {
+            current.reference?.detach()
+            let main = try current.main.serializedPreservingBody(of: self)
+            return try dataByUpdatingParts(updating: [Self.mainDocumentPath: main])
+        }
+        return try dataByUpdatingParts(updating: current.creatingStory(
+            data: previous.story?.data ?? current.emptyStoryData()
+        ))
     }
 }
 
@@ -129,8 +221,8 @@ public enum OOXMLPageNumberEditError: LocalizedError, Equatable {
 }
 
 extension OOXMLPackage {
-    /// Insert or remove only the canonical standalone PAGE paragraph. A
-    /// preceding simple footer paragraph remains verbatim in the story.
+    /// Insert or remove only the canonical standalone PAGE paragraph.
+    /// Preserve all preceding literal footer paragraphs as authored.
     public func settingStandardPageNumber(_ enabled: Bool) throws -> Data {
         let target = try SimpleStoryTarget(package: self, region: .footer)
         if let section = target.main.section, !Self.supportsPlainArabicPageNumber(section) {
@@ -173,8 +265,11 @@ private struct SimpleStoryTarget {
         let body: XMLElement
         let word: String
         let section: XMLElement?
+        let sections: [XMLElement]
+        let linkedDocumentPageStart: Int?
+        let linkedRestartsInSecondSection: Bool
 
-        init(package: OOXMLPackage) throws {
+        init(package: OOXMLPackage, linkedSectionIndex: Int? = nil) throws {
             guard let data = package.parts[OOXMLPackage.mainDocumentPath] else {
                 throw OOXMLPackageError.missingMainDocument
             }
@@ -189,17 +284,58 @@ private struct SimpleStoryTarget {
             word = namespace
             let sections = try document.nodes(forXPath: "//*[local-name()='sectPr']")
                 .compactMap { $0 as? XMLElement }.filter { $0.uri == namespace }
-            let columns = sections.first?.elements(forLocalName: "cols", uri: namespace).first
-            guard sections.count <= 1, sections.first.map({ $0.parent === body }) != false,
-                  columns.flatMap({ OOXMLPackage.headerFooterWordAttribute($0, "num") })
-                    .map({ $0 == "1" }) != false,
-                  columns?.elements(forLocalName: "col", uri: namespace).count ?? 0 <= 1 else {
-                throw OOXMLSimpleHeaderFooterError.requiresSingleSection
+            self.sections = sections
+            func singleColumn(_ section: XMLElement) -> Bool {
+                let declarations = section.elements(forLocalName: "cols", uri: namespace)
+                guard declarations.count <= 1, let columns = declarations.first else { return declarations.isEmpty }
+                return OOXMLPackage.headerFooterWordAttribute(columns, "num").map { $0 == "1" } != false
+                    && columns.elements(forLocalName: "col", uri: namespace).count <= 1
             }
-            section = sections.first
+            if let index = linkedSectionIndex {
+                guard sections.count == 2, sections.indices.contains(index),
+                      sections.allSatisfy(singleColumn),
+                      let firstProperties = sections[0].parent as? XMLElement,
+                      firstProperties.localName == "pPr", firstProperties.uri == namespace,
+                      let boundary = firstProperties.parent as? XMLElement,
+                      boundary.localName == "p", boundary.uri == namespace, boundary.parent === body,
+                      sections[1].parent === body,
+                      (body.children ?? []).compactMap({ $0 as? XMLElement }).last === sections[1],
+                      (body.children ?? []).compactMap({ $0 as? XMLElement }).contains(where: {
+                          $0.index > boundary.index && $0.index < sections[1].index &&
+                              $0.uri == namespace && ["p", "tbl"].contains($0.localName ?? "")
+                      }),
+                      try !package.headerFooterEvenAndOddEnabled(requireUnambiguous: true),
+                      sections.allSatisfy(OOXMLPackage.supportsPlainArabicPageNumber)
+                else { throw OOXMLSectionStoryLinkError.unsupportedSections }
+                let types = sections[1].elements(forLocalName: "type", uri: namespace)
+                guard types.count <= 1,
+                      types.first.map({ OOXMLPackage.headerFooterWordAttribute($0, "val") == "nextPage" }) != false,
+                      try sections.allSatisfy({ try !Self.firstPageSetting(in: $0, word: namespace).enabled })
+                else { throw OOXMLSectionStoryLinkError.unsupportedSections }
+                let originalStart = OOXMLPackage.headerFooterPageStart(sections[0])
+                let secondStart = OOXMLPackage.headerFooterPageStart(sections[1])
+                // Word copies an already authored start to its next-page
+                // section. Other restart combinations are still protected.
+                guard secondStart == nil || secondStart == originalStart
+                else { throw OOXMLSectionStoryLinkError.unsupportedSections }
+                section = sections[index]
+                linkedDocumentPageStart = originalStart ?? 1
+                linkedRestartsInSecondSection = secondStart != nil
+            } else {
+                guard sections.count <= 1, sections.first.map({ $0.parent === body && singleColumn($0) }) != false else {
+                    throw OOXMLSimpleHeaderFooterError.requiresSingleSection
+                }
+                section = sections.first
+                linkedDocumentPageStart = nil
+                linkedRestartsInSecondSection = false
+            }
         }
 
         func firstPageSetting() throws -> (enabled: Bool, node: XMLElement?) {
+            try Self.firstPageSetting(in: section, word: word)
+        }
+
+        static func firstPageSetting(in section: XMLElement?, word: String) throws -> (enabled: Bool, node: XMLElement?) {
             let nodes = (section?.children ?? []).compactMap { $0 as? XMLElement }
                 .filter { $0.localName == "titlePg" }
             guard nodes.count <= 1 else { throw OOXMLSimpleHeaderFooterError.complexOrShared }
@@ -240,14 +376,16 @@ private struct SimpleStoryTarget {
     let variant: OOXMLHeaderFooterContent.Variant
     let office: String
     let story: Source?
+    let reference: XMLElement?
     var word: String { main.word }
 
     init(package: OOXMLPackage, region: OOXMLHeaderFooterContent.Region,
-         variant: OOXMLHeaderFooterContent.Variant = .default) throws {
+         variant: OOXMLHeaderFooterContent.Variant = .default, linkedSectionIndex: Int? = nil) throws {
         self.package = package
         self.region = region
         self.variant = variant
-        let main = try Main(package: package)
+        let main = try Main(package: package, linkedSectionIndex: linkedSectionIndex)
+        guard linkedSectionIndex == nil || variant == .default else { throw OOXMLSectionStoryLinkError.unsupportedSections }
         guard variant != .even else { throw OOXMLSimpleHeaderFooterError.complexOrShared }
         if variant == .first, try !main.firstPageSetting().enabled {
             throw OOXMLSimpleHeaderFooterError.inactiveFirstPage
@@ -255,15 +393,19 @@ private struct SimpleStoryTarget {
         self.main = main
         let office = main.word == WordprocessingML.strictNamespace ? Self.strictRelationships : Self.transitionalRelationships
         self.office = office
-        let references = (main.section?.children ?? []).compactMap { $0 as? XMLElement }.filter {
-            $0.uri == main.word && ($0.localName == "headerReference" || $0.localName == "footerReference")
+        func storyReferences(in section: XMLElement) -> [XMLElement] {
+            (section.children ?? []).compactMap { $0 as? XMLElement }.filter {
+                $0.uri == main.word && ($0.localName == "headerReference" || $0.localName == "footerReference")
+            }
         }
+        let references = main.section.map(storyReferences(in:)) ?? []
         let candidates = references.filter {
             $0.localName == region.rawValue + "Reference"
                 && (OOXMLPackage.headerFooterWordAttribute($0, "type") ?? "default") == variant.rawValue
         }
         guard candidates.count <= 1 else { throw OOXMLSimpleHeaderFooterError.complexOrShared }
-        guard let reference = candidates.first else { story = nil; return }
+        reference = candidates.first
+        guard let reference else { story = nil; return }
 
         guard let id = reference.attributes?.first(where: { $0.localName == "id" && $0.uri == office })?.stringValue,
               let data = package.parts[Self.relationshipPath],
@@ -280,7 +422,7 @@ private struct SimpleStoryTarget {
             throw OOXMLSimpleHeaderFooterError.complexOrShared
         }
         // Both repeated r:id and separate relationships to the same part count.
-        guard references.filter({
+        guard main.sections.flatMap(storyReferences(in:)).filter({
             $0.attributes?.first(where: { $0.localName == "id" && $0.uri == office })?.stringValue == id
         }).count == 1, try Self.allRelationshipTargets(in: package).filter({ Self.partKey($0) == Self.partKey(path) }).count == 1 else {
             throw OOXMLSimpleHeaderFooterError.complexOrShared
@@ -330,17 +472,43 @@ private struct SimpleStoryTarget {
 }
 
 private extension SimpleStoryTarget {
+    func emptyStoryData() -> Data {
+        let name = region == .header ? "hdr" : "ftr"
+        return Data("""
+            <w:\(name) xmlns:w="\(word)"><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="280" w:lineRule="exact"/></w:pPr>
+            <w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:r></w:p></w:\(name)>
+            """.utf8)
+    }
+
     func creatingStory(_ text: String) throws -> [String: Data] {
-        let storyName = region == .header ? "hdr" : "ftr"
-        // Give a newly authored story explicit, ordinary line and font
-        // geometry independent of the body document's default style.
-        let paragraph = """
-        <w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="280" w:lineRule="exact"/></w:pPr>
-        <w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:r></w:p>
-        """
-        let empty = Data("<w:\(storyName) xmlns:w=\"\(word)\">\(paragraph)</w:\(storyName)>".utf8)
-        let story = try PlainStory(data: empty, region: region, namespace: word)
+        let story = try PlainStory(data: emptyStoryData(), region: region, namespace: word)
         return try creatingStory(data: story.replacingText(with: text))
+    }
+
+    func safeLinkText() throws -> String? {
+        guard let story else { return "" }
+        if let plain = try? PlainStory(data: story.data, region: region, namespace: word) {
+            return plain.text
+        }
+        // Scoped, relationship-free footer containing one recognized live
+        // PAGE field. Copy the full XML part; never replace the cache by text.
+        guard region == .footer else { throw OOXMLSimpleHeaderFooterError.complexOrShared }
+        let xml = try Self.xml(story.data)
+        guard let root = xml.rootElement(), root.uri == word, root.localName == "ftr" else {
+            throw OOXMLSimpleHeaderFooterError.complexOrShared
+        }
+        let paragraphs = try SimpleStory.children(root, names: ["p"], namespace: word)
+        let allowed: Set<String> = ["p", "pPr", "spacing", "jc", "widowControl", "r", "rPr",
+             "rFonts", "sz", "szCs", "b", "bCs", "i", "iCs", "u", "strike", "noProof", "color", "lang",
+             "t", "fldSimple", "fldChar", "instrText"]
+        let elements = try root.nodes(forXPath: ".//*").compactMap { $0 as? XMLElement }
+        guard elements.allSatisfy({ $0.uri == word && allowed.contains($0.localName ?? "") }),
+              try paragraphs.allSatisfy(OOXMLPageNumberField.paragraphContainsOnlyClosedFields),
+              paragraphs.flatMap(OOXMLPageNumberField.cachedResultGroups(in:)).count == 1,
+              elements.filter({ $0.localName == "fldSimple"
+                || ($0.localName == "fldChar" && OOXMLPackage.headerFooterWordAttribute($0, "fldCharType") == "begin")
+              }).count == 1 else { throw OOXMLSimpleHeaderFooterError.complexOrShared }
+        return nil
     }
 
     func creatingStory(data: Data) throws -> [String: Data] {
@@ -646,101 +814,191 @@ private struct PageNumberFooter {
     let root: XMLElement
     let word: String
     let number: XMLElement?
-    let plainStory: SimpleStory?
+    let plainParagraphs: [XMLElement]
+    let textLeaves: [XMLElement]
     var hasNumber: Bool { number != nil }
 
     init(data: Data, word: String) throws {
         self.word = word
-        document = try SimpleStoryTarget.xml(data)
-        guard let root = document.rootElement(), root.uri == word, root.localName == "ftr",
+        let parsed = try SimpleStoryTarget.xml(data)
+        document = parsed
+        guard let root = parsed.rootElement(), root.uri == word, root.localName == "ftr",
               let paragraphs = Self.onlyElements(root, word: word, names: ["p"]),
-              (1...2).contains(paragraphs.count), let last = paragraphs.last else {
-            throw OOXMLPageNumberEditError.unsupportedFooter
-        }
+              let last = paragraphs.last else { throw OOXMLPageNumberEditError.unsupportedFooter }
         self.root = root
         number = Self.isCanonicalNumber(last, word: word) ? last : nil
         let preceding = number == nil ? paragraphs : Array(paragraphs.dropLast())
-        guard preceding.count <= 1 else { throw OOXMLPageNumberEditError.unsupportedFooter }
-        if let paragraph = preceding.first {
-            do { plainStory = try SimpleStory(document: document, paragraph: paragraph, region: .footer, namespace: word) }
-            catch { throw OOXMLPageNumberEditError.unsupportedFooter }
-        } else {
-            plainStory = nil
-        }
+        plainParagraphs = preceding
+        textLeaves = try preceding.flatMap { try Self.literalLeaves(in: $0, word: word) }
     }
 
-    static func paragraphXML(namespace: String, cache: Int) -> String {
-        // PAGE is intrinsically recalculated on pagination. Setting dirty on
-        // new fields can trigger Word's update-external-links prompt.
-        "<w:p xmlns:w=\"\(namespace)\"><w:pPr><w:jc w:val=\"right\"/></w:pPr>"
-        + "<w:fldSimple w:instr=\"PAGE\"><w:r><w:t>\(cache)</w:t></w:r></w:fldSimple></w:p>"
+    static func paragraphXML(namespace: String, cache: Int, legacy: Bool = false) -> String {
+        // Explicit geometry makes the new paragraph measurable without
+        // changing inherited defaults or any previous paragraph properties.
+        // Never set dirty: Word PAGE is intrinsically recalculated and dirty
+        // can trigger the misleading update-external-links warning on open.
+        let spacing = legacy ? "" : #"<w:spacing w:before="0" w:after="0" w:line="280" w:lineRule="exact"/>"#
+        let font = legacy ? "" : #"<w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="24"/></w:rPr>"#
+        return "<w:p xmlns:w=\"\(namespace)\"><w:pPr>\(spacing)<w:jc w:val=\"right\"/></w:pPr>"
+            + "<w:fldSimple w:instr=\"PAGE\"><w:r>\(font)<w:t>\(cache)</w:t></w:r></w:fldSimple></w:p>"
     }
 
     func settingNumber(_ enabled: Bool, cache: Int) throws -> Data {
-        // Foundation can retain whitespace-only xml:space content as an
-        // unmaterialized text leaf. Snapshot from the original parsed tree
-        // and materialize it before either addition or removal.
-        let originalText = plainStory?.text ?? ""
-        if let leaf = plainStory?.leaf, leaf.childCount == 0, !originalText.isEmpty,
-           let run = plainStory?.run, let index = run.children?.firstIndex(where: { $0 === leaf }),
-           let name = leaf.name {
-            let replacement = XMLElement(name: name, stringValue: originalText)
-            replacement.namespaces = leaf.namespaces?.compactMap { $0.copy() as? XMLNode }
-            replacement.attributes = leaf.attributes?.compactMap { $0.copy() as? XMLNode }
-            run.replaceChild(at: index, with: replacement)
+        // Capture every authored token/attribute before serialization.
+        // Foundation can retain whitespace-only w:t as latent raw XML
+        // without a child; make that literal explicit before any mutation.
+        var originalShape = plainParagraphs.map { Shape($0, word: word) }
+        let rootAttributes = Shape.attributes(of: root)
+        for leaf in textLeaves where leaf.childCount == 0 {
+            let value = OOXMLDocumentXML.literalWordText(in: leaf)
+            guard !value.isEmpty, let name = leaf.name, let run = leaf.parent as? XMLElement,
+                  let index = run.children?.firstIndex(where: { $0 === leaf }) else { continue }
+            let copy = XMLElement(name: name, stringValue: value)
+            copy.namespaces = leaf.namespaces?.compactMap { $0.copy() as? XMLNode }
+            copy.attributes = leaf.attributes?.compactMap { $0.copy() as? XMLNode }
+            run.replaceChild(at: index, with: copy)
         }
         if enabled {
-            // Keep even the original empty paragraph's formatting. Only a
-            // completely bare empty paragraph is safe to replace to avoid
-            // accumulating blank lines across insertion/removal.
-            if let original = plainStory?.paragraph, original.childCount == 0,
-               (original.attributes ?? []).isEmpty {
-                original.detach()
-            }
+            // Even an otherwise bare w:p is an authored blank line.
             root.addChild(try XMLElement(xmlString: Self.paragraphXML(namespace: word, cache: cache)))
         } else if let number {
-            if plainStory == nil {
-                root.addChild(try XMLElement(xmlString: "<w:p xmlns:w=\"\(word)\"/>"))
+            if plainParagraphs.isEmpty {
+                // A footer part with no content needs an empty paragraph.
+                let blank = try XMLElement(xmlString: "<w:p xmlns:w=\"\(word)\"/>")
+                root.addChild(blank)
+                originalShape.append(Shape(blank, word: word))
             }
             number.detach()
         }
         let data = document.xmlData(options: [.nodePreserveAll])
         let witness = try PageNumberFooter(data: data, word: word)
-        guard witness.hasNumber == enabled,
-              originalText.utf16.elementsEqual((witness.plainStory?.text ?? "").utf16) else {
-            throw OOXMLPageNumberEditError.unsupportedFooter
-        }
+        guard witness.hasNumber == enabled, Shape.attributes(of: witness.root) == rootAttributes,
+              witness.plainParagraphs.map({ Shape($0, word: word) }) == originalShape
+        else { throw OOXMLPageNumberEditError.unsupportedFooter }
         return data
     }
 
+    private struct Shape: Equatable {
+        struct Attribute: Equatable {
+            let namespace: String
+            let name: String
+            let value: [UInt16]
+        }
+        let namespace: String?
+        let name: String?
+        let attributes: [Attribute]
+        let literal: [UInt16]?
+        struct Other: Equatable {
+            let kind: XMLNode.Kind
+            let name: String?
+            let value: [UInt16]
+        }
+        let otherContent: [Other]
+        let children: [Shape]
+
+        static func attributes(of element: XMLElement) -> [Attribute] {
+            (element.attributes ?? []).map {
+                .init(namespace: $0.uri ?? "", name: $0.localName ?? $0.name ?? "",
+                      value: Array(($0.stringValue ?? "").utf16))
+            }.sorted {
+                if $0.namespace != $1.namespace { return $0.namespace < $1.namespace }
+                return $0.name < $1.name
+            }
+        }
+
+        init(_ element: XMLElement, word: String) {
+            namespace = element.uri
+            name = element.localName
+            attributes = Self.attributes(of: element)
+            let isLiteral = element.uri == word && element.localName == "t"
+            literal = isLiteral ? Array(OOXMLDocumentXML.literalWordText(in: element).utf16) : nil
+            otherContent = (element.children ?? []).compactMap { node in
+                guard !(node is XMLElement) else { return nil }
+                let value = node.stringValue ?? ""
+                if node.kind == .text, isLiteral || value.allSatisfy(\.isWhitespace) { return nil }
+                return .init(kind: node.kind, name: node.name, value: Array(value.utf16))
+            }
+            children = (element.children ?? []).compactMap {
+                ($0 as? XMLElement).map { Shape($0, word: word) }
+            }
+        }
+    }
+
     private static func onlyElements(_ node: XMLElement, word: String, names: Set<String>) -> [XMLElement]? {
+        try? SimpleStory.children(node, names: names, namespace: word)
+    }
+
+    /// The number command never alters text or character formatting, so a
+    /// footer may contain several ordinary text runs and explicit line tokens.
+    /// There must be no fields (aside from the final canonical PAGE), foreign
+    /// markup, links, drawings, tables, or reordered structural properties.
+    private static func literalLeaves(in paragraph: XMLElement, word: String) throws -> [XMLElement] {
+        let failure = OOXMLPageNumberEditError.unsupportedFooter
+        guard let nodes = onlyElements(paragraph, word: word, names: ["pPr", "r", "proofErr"]),
+              nodes.dropFirst().allSatisfy({ $0.localName != "pPr" }) else { throw failure }
         var result: [XMLElement] = []
-        for child in node.children ?? [] {
-            if child.kind == .text, child.stringValue?.allSatisfy(\.isWhitespace) == true { continue }
-            guard let element = child as? XMLElement, element.uri == word,
-                  let tag = element.localName, names.contains(tag) else { return nil }
-            result.append(element)
+        for child in nodes {
+            switch child.localName {
+            case "pPr":
+                guard let props = onlyElements(child, word: word, names: ["pStyle", "jc", "spacing", "tabs", "widowControl"]),
+                      Set(props.compactMap(\.localName)).count == props.count else { throw failure }
+                for prop in props {
+                    if prop.localName == "tabs" {
+                        guard let tabs = onlyElements(prop, word: word, names: ["tab"]),
+                              tabs.allSatisfy({ $0.childCount == 0 }) else { throw failure }
+                    } else if prop.childCount != 0 { throw failure }
+                }
+            case "proofErr":
+                guard child.childCount == 0 else { throw failure }
+            case "r":
+                guard let run = onlyElements(child, word: word, names: ["rPr", "t", "br", "cr", "tab"]),
+                      run.dropFirst().allSatisfy({ $0.localName != "rPr" }) else { throw failure }
+                for token in run {
+                    switch token.localName {
+                    case "rPr":
+                        let simple: Set<String> = ["rFonts", "b", "bCs", "i", "iCs", "u", "strike", "color",
+                            "sz", "szCs", "lang", "noProof", "rStyle"]
+                        guard let props = onlyElements(token, word: word, names: simple),
+                              Set(props.compactMap(\.localName)).count == props.count,
+                              props.allSatisfy({ $0.childCount == 0 }) else { throw failure }
+                    case "t":
+                        guard (token.children ?? []).allSatisfy({ $0.kind == .text }),
+                              (token.attributes ?? []).allSatisfy({
+                                  $0.localName == "space" &&
+                                      ($0.uri == SimpleStoryTarget.xmlNamespace || $0.name == "xml:space")
+                              }) else { throw failure }
+                        result.append(token)
+                    case "br":
+                        guard token.childCount == 0, (token.attributes ?? []).allSatisfy({
+                            $0.uri == word && $0.localName == "type" && $0.stringValue == "textWrapping"
+                        }) else { throw failure }
+                    case "cr", "tab":
+                        guard token.childCount == 0, (token.attributes ?? []).isEmpty else { throw failure }
+                    default: throw failure
+                    }
+                }
+            default: throw failure
+            }
         }
         return result
     }
 
     private static func isCanonicalNumber(_ p: XMLElement, word: String) -> Bool {
-        guard (p.attributes ?? []).isEmpty,
-              let parts = onlyElements(p, word: word, names: ["pPr", "fldSimple"]),
+        guard let parts = onlyElements(p, word: word, names: ["pPr", "fldSimple"]),
               parts.map(\.localName) == ["pPr", "fldSimple"],
-              (parts[0].attributes ?? []).isEmpty,
-              let alignment = onlyElements(parts[0], word: word, names: ["jc"])?.only,
-              alignment.childCount == 0, alignment.attributes?.count == 1,
-              OOXMLPackage.headerFooterWordAttribute(alignment, "val") == "right",
-              (parts[1].attributes ?? []).count == 1,
-              OOXMLPackage.headerFooterWordAttribute(parts[1], "instr") == "PAGE",
               let run = onlyElements(parts[1], word: word, names: ["r"])?.only,
-              (run.attributes ?? []).isEmpty,
-              let text = onlyElements(run, word: word, names: ["t"])?.only,
-              (text.attributes ?? []).isEmpty, text.children?.allSatisfy({ $0.kind == .text }) != false,
-              let cached = text.stringValue, !cached.isEmpty,
-              cached.utf8.allSatisfy({ (48...57).contains($0) }) else { return false }
-        return true
+              let leaves = onlyElements(run, word: word, names: ["rPr", "t"]),
+              let text = leaves.last, text.localName == "t",
+              (text.children ?? []).allSatisfy({ $0.kind == .text }),
+              let digits = text.stringValue, let cache = Int(digits), cache >= 0, digits == String(cache) else {
+            return false
+        }
+        for legacy in [false, true] {
+            guard let expected = try? XMLElement(xmlString: paragraphXML(namespace: word, cache: cache, legacy: legacy))
+            else { return false }
+            if Shape(p, word: word) == Shape(expected, word: word) { return true }
+        }
+        return false
     }
 }
 

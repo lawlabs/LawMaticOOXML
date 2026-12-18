@@ -335,5 +335,204 @@ struct OOXMLHeaderFooterEditingTests {
         #expect(try edited.simpleHeaderFooterText(for: .header) == "IDENTICAL\nIDENTICAL\nREVISED")
     }
 
+    private func linkedFixture(firstHeader: Bool = true, secondReference: String = "",
+                               type: String = "nextPage", secondKnobs: String = "", footer: String? = nil,
+                               extras: [String: String] = [:]) throws -> OOXMLPackage {
+        let header = firstHeader ? #"<w:headerReference w:type="default" r:id="header1"/>"# : ""
+        let first = """
+        <w:p><w:pPr><w:sectPr>\(header)<w:footerReference w:type="default" r:id="footer1"/>
+        <w:pgNumType w:start="2"/></w:sectPr></w:pPr><w:r><w:t>CONTRACT</w:t></w:r></w:p>
+        """
+        let last = """
+        <w:p><w:r><w:t>ANNEX</w:t></w:r></w:p>
+        <w:sectPr>\(secondReference)<w:type w:val="\(type)"/>\(secondKnobs)</w:sectPr>
+        """
+        var parts = [
+            "word/header1.xml": "<w:hdr xmlns:w=\"\(w)\"><w:p><w:r><w:t xml:space=\"preserve\">Contract </w:t></w:r></w:p></w:hdr>",
+            "word/header2.xml": "<w:hdr xmlns:w=\"\(w)\"><w:p><w:r><w:t>Prior local</w:t></w:r></w:p></w:hdr>",
+            "word/footer1.xml": "<w:ftr xmlns:w=\"\(w)\">" + (footer ?? """
+            <w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r>
+            <w:fldSimple w:instr="PAGE"><w:r><w:t>97</w:t></w:r></w:fldSimple></w:p>
+            """) + "</w:ftr>"
+        ]
+        for (path, entry) in extras { parts[path] = entry }
+        return try fixture(section: first + last,
+            relationships: relation("header1", "header", "header1.xml")
+                + relation("header2", "header", "header2.xml")
+                + relation("footer1", "footer", "footer1.xml"), extra: parts)
+    }
+
+    @Test("Detach copies only its own region; edit is independent; relink only removes reference")
+    func detachesAndRelinksDefaultSectionStory() throws {
+        let input = try linkedFixture()
+        let previous = try input.defaultSectionHeaderFooterState(for: .header, sectionIndex: 0)
+        let annex = try input.defaultSectionHeaderFooterState(for: .header, sectionIndex: 1)
+        #expect(!previous.isLinkedToPrevious && annex.isLinkedToPrevious && annex.text == "Contract ")
+        #expect(try input.settingDefaultHeaderFooterLinkedToPrevious(true, for: .header) == input.originalData)
+        #expect(throws: OOXMLSectionStoryLinkError.detachBeforeEditing) {
+            try input.settingDefaultSectionHeaderFooterText("Not yet", for: .header, sectionIndex: 1)
+        }
+        let detached = try OOXMLPackage(data: input.settingDefaultHeaderFooterLinkedToPrevious(false, for: .header))
+        let newPath = try #require(detached.headerFooterCatalog().first {
+            $0.sectionID == 1 && $0.region == .header && $0.variant == .default
+        }).sourcePartPath
+        #expect(newPath == "word/header3.xml")
+        #expect(detached.parts[newPath] == input.parts["word/header1.xml"])
+        #expect(detached.parts["word/header2.xml"] == input.parts["word/header2.xml"])
+        #expect(try detached.defaultSectionHeaderFooterState(for: .footer, sectionIndex: 1).isLinkedToPrevious)
+        #expect(try detached.settingDefaultHeaderFooterLinkedToPrevious(false, for: .header) == detached.originalData)
+        let local = try OOXMLPackage(data: detached.settingDefaultSectionHeaderFooterText("ANNEX\n\n ", for: .header, sectionIndex: 1))
+        #expect(local.parts.keys.filter { local.parts[$0] != detached.parts[$0] } == [newPath])
+        #expect(try local.defaultSectionHeaderFooterState(for: .header, sectionIndex: 1).text == "ANNEX\n\n ")
+        #expect(try local.defaultSectionHeaderFooterState(for: .header, sectionIndex: 0).text == "Contract ")
+        let restored = try OOXMLPackage(data: local.settingDefaultHeaderFooterLinkedToPrevious(true, for: .header))
+        #expect(restored.parts.keys.filter { restored.parts[$0] != local.parts[$0] } == ["word/document.xml"])
+        #expect(restored.parts[newPath] == local.parts[newPath])
+        #expect(try restored.defaultSectionHeaderFooterState(for: .header, sectionIndex: 1).text == "Contract ")
+        #expect(try OOXMLDocumentXML(data: #require(restored.parts["word/document.xml"])).paragraphTexts
+                == OOXMLDocumentXML(data: #require(input.parts["word/document.xml"])).paragraphTexts)
+    }
+
+    @Test("A missing previous story detaches to an owned blank; PAGE stays live and literal")
+    func blankAndPageLink() throws {
+        let input = try linkedFixture(firstHeader: false)
+        let blank = try OOXMLPackage(data: input.settingDefaultHeaderFooterLinkedToPrevious(false, for: .header))
+        #expect(try blank.defaultSectionHeaderFooterState(for: .header, sectionIndex: 1).text == "")
+        #expect(try !blank.defaultSectionHeaderFooterState(for: .header, sectionIndex: 1).isLinkedToPrevious)
+        #expect(try blank.headerFooterCatalog().first { $0.region == .header && $0.sectionID == 0 } == nil)
+        let lower = try OOXMLPackage(data: input.settingDefaultHeaderFooterLinkedToPrevious(false, for: .footer))
+        let first = try #require(lower.headerFooterCatalog().first { $0.region == .footer && $0.sectionID == 0 })
+        let second = try #require(lower.headerFooterCatalog().first { $0.region == .footer && $0.sectionID == 1 })
+        #expect(first.sourcePartPath != second.sourcePartPath)
+        #expect(lower.parts[first.sourcePartPath] == lower.parts[second.sourcePartPath])
+        #expect(first.linkedDocumentPageStart == 2 && second.linkedDocumentPageStart == 2)
+        #expect(first.replacingPageNumberFields(with: 2).string == "Page 2")
+        #expect(second.replacingPageNumberFields(with: 4).string == "Page 4")
+        #expect(try lower.defaultSectionHeaderFooterState(for: .footer, sectionIndex: 1).text == nil)
+        #expect(throws: OOXMLSimpleHeaderFooterError.complexOrShared) {
+            try lower.settingDefaultSectionHeaderFooterText("Do not flatten", for: .footer, sectionIndex: 1)
+        }
+    }
+
+    @Test("Complex native PAGE may be copied, but locked and unrelated fields remain outside mutation scope")
+    func strictPageCopy() throws {
+        let field = """
+        <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>
+        <w:r><w:instrText xml:space="preserve"> PAGE \\* MERGEFORMAT </w:instrText></w:r>
+        <w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>97</w:t></w:r>
+        <w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>
+        """
+        let original = try linkedFixture(footer: field)
+        let copied = try OOXMLPackage(data: original.settingDefaultHeaderFooterLinkedToPrevious(false, for: .footer))
+        #expect(copied.parts["word/footer1.xml"] == copied.parts["word/footer2.xml"])
+        for bad in [field.replacingOccurrences(of: #"w:fldCharType="begin""#, with: #"w:fldCharType="begin" w:fldLock="true""#),
+                    field.replacingOccurrences(of: " PAGE ", with: " NUMPAGES ")] {
+            let source = try linkedFixture(footer: bad)
+            #expect(throws: OOXMLSimpleHeaderFooterError.complexOrShared) {
+                try source.settingDefaultHeaderFooterLinkedToPrevious(false, for: .footer)
+            }
+        }
+    }
+
+    @Test("Section links refuse already-shared, continuous, restart and special-page cases")
+    func protectsIneligibleSections() throws {
+        for source in [try linkedFixture(type: "continuous"),
+                       try linkedFixture(secondKnobs: #"<w:pgNumType w:start="1"/>"#),
+                       try linkedFixture(secondKnobs: "<w:titlePg/>"),
+                       try linkedFixture(secondKnobs: #"<w:cols w:num="2"/>"#)] {
+            #expect(throws: OOXMLSectionStoryLinkError.unsupportedSections) {
+                try source.settingDefaultHeaderFooterLinkedToPrevious(false, for: .header)
+            }
+            #expect(try source.headerFooterCatalog().allSatisfy { $0.linkedDocumentPageStart == nil })
+        }
+        let shared = try linkedFixture(secondReference: #"<w:headerReference w:type="default" r:id="header1"/>"#)
+        #expect(throws: OOXMLSimpleHeaderFooterError.complexOrShared) {
+            try shared.settingDefaultHeaderFooterLinkedToPrevious(true, for: .header)
+        }
+        let linkedRelationship = """
+        <Relationships xmlns="\(rel)"><Relationship Id="link" Type="\(r)/image" Target="media/test.png"/></Relationships>
+        """
+        let opaque = try linkedFixture(extras: ["word/_rels/header1.xml.rels": linkedRelationship])
+        #expect(throws: OOXMLSimpleHeaderFooterError.complexOrShared) {
+            try opaque.settingDefaultHeaderFooterLinkedToPrevious(false, for: .header)
+        }
+    }
+
+    private func pageFixture(_ lines: String, extra: [String: String] = [:]) throws -> OOXMLPackage {
+        let section = #"<w:sectPr><w:footerReference w:type="default" r:id="footer1"/></w:sectPr>"#
+        var parts = extra
+        parts["word/footer1.xml"] = "<w:ftr xmlns:w=\"\(w)\">\(lines)</w:ftr>"
+        return try fixture(section: section, relationships: relation("footer1", "footer", "footer1.xml"), extra: parts)
+    }
+
+    @Test("Preserves each multiline footer paragraph and token when adding and removing genuine PAGE")
+    func addsPageFieldAfterAllPlainParagraphs() throws {
+        let original = try pageFixture("""
+        <w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="480" w:lineRule="exact"/>
+        <w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="22"/></w:rPr>
+        <w:t xml:space="preserve">  Начало &amp; 👩🏽‍💻  </w:t></w:r>
+        <w:r><w:tab/><w:t>SECOND</w:t><w:br/><w:t>SOFT</w:t><w:cr/></w:r></w:p>
+        <w:p/><w:p><w:r><w:t xml:space="preserve">   </w:t></w:r></w:p><w:p/>
+        """)
+        let added = try OOXMLPackage(data: original.settingStandardPageNumber(true))
+        #expect(try added.settingStandardPageNumber(true) == added.originalData)
+        let removed = try OOXMLPackage(data: added.settingStandardPageNumber(false))
+        #expect(try removed.settingStandardPageNumber(false) == removed.originalData)
+        #expect(added.parts.keys.filter { added.parts[$0] != original.parts[$0] } == ["word/footer1.xml"])
+        #expect(removed.parts.keys.filter { removed.parts[$0] != original.parts[$0] }.allSatisfy { $0 == "word/footer1.xml" })
+        let before = try #require(original.headerFooterCatalog().first)
+        let after = try #require(added.headerFooterCatalog().first)
+        let restored = try #require(removed.headerFooterCatalog().first)
+        #expect(before.attributedString.isEqual(to: restored.attributedString))
+        #expect(after.replacingPageNumberFields(with: 4).string.utf16.elementsEqual(
+                (before.attributedString.string + "\n4").utf16))
+        #expect(after.pageNumberRanges.count == 1 && restored.pageNumberRanges.isEmpty)
+        let xml = try XMLDocument(data: #require(added.parts["word/footer1.xml"]))
+        #expect(try xml.nodes(forXPath: "/*/*[local-name()='p']").count == 5)
+        for tag in ["tab", "br", "cr", "b", "jc"] {
+            #expect(try xml.nodes(forXPath: "/*/*[1]//*[local-name()='\(tag)']").count == 1)
+        }
+        let p = try #require(xml.nodes(forXPath: "/*/*[last()]").first as? XMLElement)
+        let field = try #require(p.elements(forLocalName: "fldSimple", uri: w).first)
+        #expect(OOXMLPackage.headerFooterWordAttribute(field, "instr") == "PAGE")
+        #expect(OOXMLPackage.headerFooterWordAttribute(field, "dirty") == nil)
+    }
+
+    @Test("New PAGE stays measurable in a styled DOCX and bare blank lines stay authored")
+    func measurableAndBlankFooters() throws {
+        let styled = try pageFixture("""
+        <w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="480" w:lineRule="exact"/></w:pPr>
+        <w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="22"/></w:rPr><w:t>STYLED</w:t></w:r></w:p>
+        """, extra: ["word/styles.xml": "<w:styles xmlns:w=\"\(w)\"/>"])
+        let backed = try OOXMLPackage(data: styled.settingStandardPageNumber(true))
+        #expect(try backed.headerFooterCatalog().first?.canMeasureBodyReservation == true)
+        let blank = try pageFixture("<w:p/>")
+        let added = try OOXMLPackage(data: blank.settingStandardPageNumber(true))
+        #expect(try added.headerFooterCatalog().first?.attributedString.string == "\n1")
+        let removed = try OOXMLPackage(data: added.settingStandardPageNumber(false))
+        let xml = try XMLDocument(data: #require(removed.parts["word/footer1.xml"]))
+        #expect(try xml.nodes(forXPath: "/*/*[local-name()='p']").count == 1)
+    }
+
+    @Test("Only one canonical trailing PAGE field can be changed, including the original minimal format")
+    func keepsOldCanonicalPageCommandScoped() throws {
+        let old = #"<w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:fldSimple w:instr="PAGE"><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>"#
+        let before = "<w:p><w:r><w:t>KEEP</w:t></w:r></w:p><w:p/>"
+        let legacy = try pageFixture(before + old)
+        #expect(try legacy.settingStandardPageNumber(true) == legacy.originalData)
+        let removed = try OOXMLPackage(data: legacy.settingStandardPageNumber(false))
+        #expect(try removed.simpleHeaderFooterText(for: .footer) == "KEEP\n")
+        for payload in [old + before, old + old,
+                        old.replacingOccurrences(of: "<w:jc ", with: "<!--protected--><w:jc "),
+                        "<w:p><w:r><w:drawing/></w:r></w:p>", "<w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>"] {
+            let source = try pageFixture(payload)
+            for enabled in [false, true] {
+                #expect(throws: OOXMLPageNumberEditError.unsupportedFooter) {
+                    try source.settingStandardPageNumber(enabled)
+                }
+            }
+        }
+    }
+
 }
 #endif

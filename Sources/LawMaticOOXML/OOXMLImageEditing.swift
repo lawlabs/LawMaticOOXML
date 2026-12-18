@@ -36,7 +36,277 @@ public struct OOXMLPictureReattachmentTarget: Equatable, Sendable {
     }
 }
 
+public enum OOXMLCompoundPasteLimits {
+    public static let pictures = 512
+    public static let clipboardItems = 2 * pictures + 1
+    public static let encodedBytes = 25 * 1024 * 1024
+    public static let rasterPixels = 128_000_000
+    public static let singleBitmapPixels = 64_000_000
+    public static let textUTF16Units = 100_000
+    public static let insertedParagraphs = 2048
+}
+
+/// In-band clipboard fragments, already decoded by the native editor.
+public enum OOXMLCompoundPastePiece {
+    case text(String, OOXMLEditorTextStyle)
+    case image(Data, fileExtension: String, widthPoints: Double, heightPoints: Double)
+}
+
+public enum OOXMLCompoundPasteError: LocalizedError {
+    case fixedLineSpacing
+    case payloadTooLarge
+
+    public var errorDescription: String? {
+        switch self {
+        case .fixedLineSpacing:
+            "Рисунок не вставлен: у абзаца фиксированный межстрочный интервал. Выберите обычный интервал или вставьте фрагмент в другой абзац."
+        case .payloadTooLarge:
+            "Фрагмент слишком большой. Скопируйте его по частям. Документ не изменён."
+        }
+    }
+}
+
+public struct OOXMLCompoundPasteResult {
+    public let data: Data
+    public let expectedParagraphs: [String]
+    public let normalizedCaret: Int
+    public let addedMediaPaths: [String]
+}
+
 public extension OOXMLPackage {
+    /// Replace text in one ordinary body paragraph and insert text/drawings in
+    /// their exact clipboard order. No existing passage is rebuilt wholesale.
+    func insertingCompoundClipboard(_ pieces: [OOXMLCompoundPastePiece],
+                                    replacing range: NSRange, editorText: String) throws -> OOXMLCompoundPasteResult {
+        guard let source = parts[Self.mainDocumentPath], source.count <= 8 * 1024 * 1024,
+              !pieces.isEmpty, pieces.count <= 4096,
+              range.location >= 0, range.location != NSNotFound, range.length >= 0,
+              range.length <= OOXMLCompoundPasteLimits.textUTF16Units else { throw OOXMLPackageError.unsafeTextMapping }
+        let baseline = try OOXMLDocumentXML(data: source).paragraphTexts
+        let editorParagraphs = OOXMLDocumentXML.editorParagraphTexts(editorText)
+        func same(_ lhs: [String], _ rhs: [String]) -> Bool {
+            lhs.count == rhs.count && zip(lhs, rhs).allSatisfy { $0.0.utf16.elementsEqual($0.1.utf16) }
+        }
+        guard same(baseline, editorParagraphs) else { throw OOXMLPackageError.unsafeTextMapping }
+        let xml = try XMLDocument(data: source, options: [.nodePreserveAll, .nodeLoadExternalEntitiesNever])
+        let w = Self.imageWordNamespace
+        guard xml.dtd == nil, let root = xml.rootElement(), root.uri == w,
+              let body = root.elements(forLocalName: "body", uri: w).first,
+              // The existing text-run/drawing writers use the standard w
+              // prefix. Refuse unusual documents instead of binding wrong XML.
+              root.resolveNamespace(forName: "w:p")?.stringValue == w
+        else { throw OOXMLPackageError.unsafeDrawingEdit }
+        let paragraphs = try xml.nodes(forXPath: "//*[local-name()='body']//*[local-name()='p']")
+            .compactMap { $0 as? XMLElement }
+        guard paragraphs.count == baseline.count else { throw OOXMLPackageError.unsafeTextMapping }
+        var start = 0
+        guard let index = baseline.firstIndex(where: { value in
+            let length = value.utf16.count
+            if range.location <= start + length { return true }
+            start += length + 1
+            return false
+        }), paragraphs.indices.contains(index) else { throw OOXMLPackageError.unsafeTextMapping }
+        let original = baseline[index] as NSString, target = paragraphs[index], lo = range.location - start
+        guard range.length <= original.length - lo, target.parent === body, target.uri == w,
+              Self.compoundPasteTargetIsOutsideComplexField(target, in: body),
+              !target.elements(forLocalName: "pPr", uri: w).contains(where: {
+                  !$0.elements(forLocalName: "sectPr", uri: w).isEmpty
+                      || !$0.elements(forLocalName: "numPr", uri: w).isEmpty
+              }) else { throw OOXMLPackageError.unsafeStructuralParagraphEdit }
+        if target.elements(forLocalName: "pPr", uri: w).contains(where: { properties in
+            properties.elements(forLocalName: "spacing", uri: w).contains {
+                Self.headerFooterWordAttribute($0, "lineRule") == "exact"
+            }
+        }) {
+            // Inline pictures are clipped when Microsoft Word must keep an
+            // exactly fixed line height. Do not silently alter that setting.
+            throw OOXMLCompoundPasteError.fixedLineSpacing
+        }
+        let hi = lo + range.length
+        func isBoundary(_ offset: Int) -> Bool {
+            offset == original.length || original.rangeOfComposedCharacterSequence(at: offset).location == offset
+        }
+        guard isBoundary(lo), isBoundary(hi),
+              !original.substring(with: NSRange(location: lo, length: range.length))
+                    .contains(OOXMLImageCatalog.objectCharacter)
+        else { throw OOXMLPackageError.unsafeTextMapping }
+
+        try OOXMLDocumentXML.materializeLiteralSpaceNodes(in: xml)
+        let metadata = target.attributes?.compactMap { $0.copy() as? XMLNode }
+        let prefix: XMLElement, suffix: XMLElement
+        if lo == hi {
+            (prefix, suffix) = try SectionBreakXML.split(target, at: lo, literal: original, word: w,
+                                                          acceptingToken: Self.compoundPasteExistingToken)
+        } else {
+            let halves = try SectionBreakXML.split(target, at: hi, literal: original, word: w,
+                                                  acceptingToken: Self.compoundPasteExistingToken)
+            let startHalves = try SectionBreakXML.split(halves.left, at: lo,
+                literal: original.substring(to: hi) as NSString, word: w,
+                acceptingToken: Self.compoundPasteExistingToken)
+            prefix = startHalves.left
+            suffix = halves.right
+            startHalves.right.detach()
+        }
+        // All introduced paragraphs are new. Keep the old paragraph's metadata
+        // once, on its first surviving paragraph, never duplicate w14 IDs.
+        if prefix !== target { prefix.attributes = metadata }
+        if suffix === target, prefix !== target { suffix.attributes = nil }
+        let properties = prefix.elements(forLocalName: "pPr", uri: w).first
+        var current = prefix
+        var media = try ClipboardMediaBatch(parts:parts,document:xml)
+        var insertedParagraphs = [original.substring(to: lo)]
+        var length = 0
+        for piece in pieces {
+            switch piece {
+            case .text(let value, let style):
+                guard value.utf16.count <= OOXMLCompoundPasteLimits.textUTF16Units, value.unicodeScalars.allSatisfy({
+                    $0.value == 9 || $0.value == 10 || $0.value == 0x2028
+                        || ($0.value >= 32 && ![0x2029, 0xFFFC, 0xFFFE, 0xFFFF].contains($0.value))
+                }) else { throw OOXMLPackageError.unsafeTextMapping }
+                length += value.utf16.count
+                for (index, text) in value.components(separatedBy: "\n").enumerated() {
+                    if index > 0 {
+                        let next = try SectionBreakXML.element("p", word: w)
+                        if let copy = properties?.copy() as? XMLElement { next.addChild(copy) }
+                        body.insertChild(next, at: suffix.index)
+                        current = next
+                        insertedParagraphs.append("")
+                    }
+                    if !text.isEmpty {
+                        OOXMLDocumentXML.appendClipboardText(text, style: style, to: current)
+                        insertedParagraphs[insertedParagraphs.count - 1] += text
+                    }
+                }
+            case .image(let data, let fileExtension, let width, let height):
+                current.addChild(try media.makeInlineRun(.init(data:data,fileExtension:fileExtension,widthPoints:width,heightPoints:height)))
+                insertedParagraphs[insertedParagraphs.count - 1].append(OOXMLImageCatalog.objectCharacter)
+                length += 1
+            }
+            guard length <= OOXMLCompoundPasteLimits.textUTF16Units + OOXMLCompoundPasteLimits.pictures,
+                  insertedParagraphs.count <= OOXMLCompoundPasteLimits.insertedParagraphs
+            else { throw OOXMLCompoundPasteError.payloadTooLarge }
+        }
+        guard !media.added.isEmpty else { throw OOXMLPackageError.unsafeDrawingEdit }
+        for child in suffix.imageEditElements where child.imageEditLocalName == "r" {
+            child.detach()
+            current.addChild(child)
+        }
+        suffix.detach()
+        insertedParagraphs[insertedParagraphs.count - 1] += original.substring(from: hi)
+        var expected = baseline
+        expected.replaceSubrange(index...index, with: insertedParagraphs)
+        let changed = xml.xmlData(options: [.nodePreserveAll])
+        guard same(try OOXMLDocumentXML(data: changed).paragraphTexts, expected) else {
+            throw OOXMLPackageError.unsafeTextMapping
+        }
+        return .init(data:try media.archive(main:changed),expectedParagraphs:expected,
+                     normalizedCaret:range.location + length,addedMediaPaths:media.added)
+    }
+
+    /// One OPC-media transaction shared by both inline edits and ordered
+    /// clipboard block insertion. No relationship or binary is published alone.
+    internal struct ClipboardMediaBatch {
+        private var updated: [String:Data]
+        private var relationships: ImageRelationshipBatch
+        private var drawingIDs: Set<UInt32>
+        private var extensions: Set<String> = []
+        private var occupiedMedia: Set<String>
+        private var nextMediaIndices: [String:Int] = [:]
+        private var mediaBytes = 0
+        private static let relationshipPath = "word/_rels/document.xml.rels"
+        private(set) var added: [String] = []
+
+        init(parts:[String:Data], document:XMLDocument) throws {
+            updated = parts
+            drawingIDs = try OOXMLPackage.drawingPropertyIDs(in:parts)
+            let reserved = Set(try document.nodes(forXPath:"//@*").filter {
+                $0.uri == OOXMLPackage.imageRelationshipNamespace
+            }.compactMap(\.stringValue))
+            relationships = try ImageRelationshipBatch(parts[Self.relationshipPath],reserving:reserved)
+            occupiedMedia = Set(parts.keys.map { $0.lowercased() })
+        }
+
+        mutating func makeInlineRun(_ image:OOXMLClipboardImage) throws -> XMLElement {
+            let width=image.widthPoints, height=image.heightPoints, data=image.data
+            guard added.count < OOXMLCompoundPasteLimits.pictures,
+                  data.count <= OOXMLCompoundPasteLimits.encodedBytes - mediaBytes,
+                  width.isFinite,height.isFinite,(0.1...10_000).contains(width),(0.1...10_000).contains(height),
+                  let ext=OOXMLPackage.normalizedImageExtension(image.fileExtension),
+                  OOXMLPackage.hasImageSignature(data,extension:ext)
+            else { throw OOXMLPackageError.unsafeDrawingEdit }
+            mediaBytes += data.count
+            var index=nextMediaIndices[ext] ?? 1
+            var path="word/media/image\(index).\(ext)"
+            while !occupiedMedia.insert(path).inserted {
+                index += 1
+                path="word/media/image\(index).\(ext)"
+            }
+            nextMediaIndices[ext]=index+1
+            let rid=relationships.add(target:"media/\((path as NSString).lastPathComponent)")
+            let drawing=try OOXMLPackage.drawingElement(relationshipID:rid,widthPoints:width,
+                heightPoints:height,name:"Рисунок из буфера обмена",reservedDrawingIDs:drawingIDs)
+            guard let docPr=drawing.imageEditDirect("inline",uri:OOXMLPackage.wordDrawingNamespace)?
+                    .imageEditDirect("docPr",uri:OOXMLPackage.wordDrawingNamespace),
+                  let id=UInt32(docPr.attribute(forName:"id")?.stringValue ?? ""),
+                  drawingIDs.insert(id).inserted
+            else { throw OOXMLPackageError.unsafeDrawingEdit }
+            let run=try SectionBreakXML.element("r",word:OOXMLPackage.imageWordNamespace)
+            run.addChild(drawing)
+            updated[path]=data
+            extensions.insert(ext)
+            added.append(path)
+            return run
+        }
+
+        func archive(main:Data) throws -> Data {
+            var final=updated
+            if !added.isEmpty {
+                final[Self.relationshipPath]=relationships.data
+                final["[Content_Types].xml"]=try OOXMLPackage.addImageContentTypes(to:final["[Content_Types].xml"],extensions:extensions)
+            }
+            final[OOXMLPackage.mainDocumentPath]=main
+            return try OOXMLPackage.createArchive(parts:final)
+        }
+    }
+
+    private static func compoundPasteExistingToken(_ node: XMLElement) -> String? {
+        switch node.imageEditLocalName {
+        case "drawing":
+            // Move the complete existing inline drawing node, never clone its
+            // relationship, media or ID. Floating and non-picture drawings aren't safe seams.
+            return safeInlinePicture(in: node) != nil ? String(OOXMLImageCatalog.objectCharacter) : nil
+        case "tab":
+            return node.childCount == 0 && (node.attributes ?? []).isEmpty ? "\t" : nil
+        case "cr":
+            return node.childCount == 0 && (node.attributes ?? []).isEmpty ? "\u{2028}" : nil
+        case "br":
+            guard node.childCount == 0,
+                  (node.attributes ?? []).allSatisfy({ $0.uri == imageWordNamespace && $0.localName == "type" }),
+                  [nil, "textWrapping"].contains(headerFooterWordAttribute(node, "type")) else { return nil }
+            return "\u{2028}"
+        default: return nil
+        }
+    }
+
+    static func compoundPasteTargetIsOutsideComplexField(_ target: XMLElement, in body: XMLElement) -> Bool {
+        var depth = 0
+        for child in body.imageEditElements {
+            if child === target { return depth == 0 }
+            for node in child.imageEditDescendants("fldChar", uri: imageWordNamespace) {
+                switch headerFooterWordAttribute(node, "fldCharType") {
+                case "begin": depth += 1
+                case "end":
+                    guard depth > 0 else { return false }
+                    depth -= 1
+                case "separate":
+                    guard depth > 0 else { return false }
+                default: return false
+                }
+            }
+        }
+        return false
+    }
+
     /// This is a read-only lexical gate. The host must additionally prove that
     /// the paragraph and the new exclusion both stay on the original sheet.
     func pictureReattachmentTargets(id: String) throws -> [OOXMLPictureReattachmentTarget] {
@@ -928,44 +1198,48 @@ public extension OOXMLPackage {
         target: String,
         reserving referencedIDs: Set<String> = []
     ) throws -> (data: Data, identifier: String) {
-        let document: XMLDocument
-        if let existingData {
-            document = try XMLDocument(data: existingData, options: [.nodePreserveAll, .nodeLoadExternalEntitiesNever])
-        } else {
-            document = try XMLDocument(
-                xmlString: "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>",
-                options: [.nodePreserveAll]
-            )
-        }
-        guard let root = document.rootElement(), root.uri == packageRelationshipNamespace,
-              root.imageEditLocalName == "Relationships" else { throw OOXMLPackageError.invalidPackage }
-        let identifiers = referencedIDs.union(root.imageEditElements.filter {
-            $0.uri == packageRelationshipNamespace && $0.imageEditLocalName == "Relationship"
-        }.compactMap { $0.attribute(forName: "Id")?.stringValue })
-        let numericIDs = identifiers.compactMap { value -> Int? in
-            guard value.hasPrefix("rId") else { return nil }
-            return Int(value.dropFirst(3))
-        }
-        var number = 1
-        let reserved = Set(numericIDs)
-        while reserved.contains(number) { number += 1 }
-        var identifier = "rId\(number)"
-        while identifiers.contains(identifier) {
-            number += 1
-            identifier = "rId\(number)"
+        var batch = try ImageRelationshipBatch(existingData, reserving: referencedIDs)
+        let id = batch.add(target: target)
+        return (batch.data, id)
+    }
+
+    private struct ImageRelationshipBatch {
+        private let document: XMLDocument
+        private let root: XMLElement
+        private var occupied: Set<Int>
+        private var next = 1
+
+        init(_ data: Data?, reserving ids: Set<String>) throws {
+            if let data {
+                document = try XMLDocument(data: data, options: [.nodePreserveAll, .nodeLoadExternalEntitiesNever])
+            } else {
+                document = try XMLDocument(
+                    xmlString: "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>",
+                    options: [.nodePreserveAll])
+            }
+            guard document.dtd == nil, let root = document.rootElement(), root.uri == packageRelationshipNamespace,
+                  root.imageEditLocalName == "Relationships" else { throw OOXMLPackageError.invalidPackage }
+            self.root = root
+            let known = ids.union(root.imageEditElements.filter {
+                $0.uri == packageRelationshipNamespace && $0.imageEditLocalName == "Relationship"
+            }.compactMap { $0.attribute(forName: "Id")?.stringValue })
+            occupied = Set(known.compactMap { $0.hasPrefix("rId") ? Int($0.dropFirst(3)) : nil })
         }
 
-        let relationship = XMLElement(name: root.imageEditQualified("Relationship"), uri: packageRelationshipNamespace)
-        relationship.addAttribute(XMLNode.attribute(withName: "Id", stringValue: identifier) as! XMLNode)
-        relationship.addAttribute(
-            XMLNode.attribute(
-                withName: "Type",
-                stringValue: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
-            ) as! XMLNode
-        )
-        relationship.addAttribute(XMLNode.attribute(withName: "Target", stringValue: target) as! XMLNode)
-        root.addChild(relationship)
-        return (document.xmlData(options: [.nodePreserveAll]), identifier)
+        mutating func add(target: String) -> String {
+            while !occupied.insert(next).inserted { next += 1 }
+            let identifier = "rId\(next)"
+            next += 1
+            let node = XMLElement(name: root.imageEditQualified("Relationship"), uri: packageRelationshipNamespace)
+            node.addAttribute(XMLNode.attribute(withName: "Id", stringValue: identifier) as! XMLNode)
+            node.addAttribute(XMLNode.attribute(withName: "Type",
+                stringValue: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image") as! XMLNode)
+            node.addAttribute(XMLNode.attribute(withName: "Target", stringValue: target) as! XMLNode)
+            root.addChild(node)
+            return identifier
+        }
+
+        var data: Data { document.xmlData(options: [.nodePreserveAll]) }
     }
 
     private static func findDrawing(
@@ -1052,30 +1326,33 @@ public extension OOXMLPackage {
     }
 
     private static func addImageContentType(to data: Data?, extension: String) throws -> Data {
+        try addImageContentTypes(to: data, extensions: [`extension`])
+    }
+
+    private static func addImageContentTypes(to data: Data?, extensions: Set<String>) throws -> Data {
         guard let data else { throw OOXMLPackageError.invalidPackage }
-        let document = try XMLDocument(data: data, options: [.nodePreserveAll])
-        guard let root = document.rootElement(), root.uri == contentTypeNamespace,
+        let document = try XMLDocument(data: data, options: [.nodePreserveAll, .nodeLoadExternalEntitiesNever])
+        guard document.dtd == nil, let root = document.rootElement(), root.uri == contentTypeNamespace,
               root.imageEditLocalName == "Types" else { throw OOXMLPackageError.invalidPackage }
-        let defaults = root.imageEditElements.filter {
-            $0.imageEditLocalName == "Default" && $0.uri == contentTypeNamespace
-                && $0.attribute(forName: "Extension")?.stringValue?.lowercased() == `extension`
+        var changed = false
+        for ext in extensions.sorted() {
+            let defaults = root.imageEditElements.filter {
+                $0.imageEditLocalName == "Default" && $0.uri == contentTypeNamespace
+                    && $0.attribute(forName: "Extension")?.stringValue?.lowercased() == ext
+            }
+            if let existing = defaults.first {
+                guard defaults.count == 1,
+                      existing.attribute(forName: "ContentType")?.stringValue?.lowercased()
+                        == imageMIMEType(for: ext) else { throw OOXMLPackageError.invalidPackage }
+                continue
+            }
+            let element = XMLElement(name: root.imageEditQualified("Default"), uri: contentTypeNamespace)
+            element.addAttribute(XMLNode.attribute(withName: "Extension", stringValue: ext) as! XMLNode)
+            element.addAttribute(XMLNode.attribute(withName: "ContentType", stringValue: imageMIMEType(for: ext)) as! XMLNode)
+            root.addChild(element)
+            changed = true
         }
-        if let existing = defaults.first {
-            guard defaults.count == 1,
-                  existing.attribute(forName: "ContentType")?.stringValue?.lowercased()
-                    == imageMIMEType(for: `extension`) else { throw OOXMLPackageError.invalidPackage }
-            return data
-        }
-        let element = XMLElement(name: root.imageEditQualified("Default"), uri: contentTypeNamespace)
-        element.addAttribute(XMLNode.attribute(withName: "Extension", stringValue: `extension`) as! XMLNode)
-        element.addAttribute(
-            XMLNode.attribute(
-                withName: "ContentType",
-                stringValue: imageMIMEType(for: `extension`)
-            ) as! XMLNode
-        )
-        root.addChild(element)
-        return document.xmlData(options: [.nodePreserveAll])
+        return changed ? document.xmlData(options: [.nodePreserveAll]) : data
     }
 
     private static func registerReplacementImageType(

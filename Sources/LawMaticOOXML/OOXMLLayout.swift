@@ -149,6 +149,9 @@ public extension NSAttributedString.Key {
     static let ooxmlWidowControl = NSAttributedString.Key("com.lawmatic.ooxml.widow-control")
     static let ooxmlSectionIndex = NSAttributedString.Key("com.lawmatic.ooxml.section-index")
     static let ooxmlSyntheticSectionBreak = NSAttributedString.Key("com.lawmatic.ooxml.synthetic-section-break")
+    /// The actual Word section's paragraph terminator and display seam.
+    /// Unlike pageBreakBefore this boundary must not be merged by Delete.
+    static let ooxmlSectionBoundary = NSAttributedString.Key("com.lawmatic.ooxml.section-boundary")
     static let ooxmlSectionBreakKind = NSAttributedString.Key("com.lawmatic.ooxml.section-break-kind")
     static let ooxmlParityFiller = NSAttributedString.Key("com.lawmatic.ooxml.parity-filler")
 }
@@ -593,14 +596,20 @@ enum OOXMLSectionProjection {
         let ranges = paragraphRanges(in: value.string)
         let text = value.string as NSString
         var boundaries: [Int: (kind: OOXMLSectionLayout.BreakKind, sectionID: Int)] = [:]
+        var actualSections = Set<Int>()
         for (outgoing, incoming) in zip(layout.sections, layout.sections.dropFirst()) {
             guard ranges.indices.contains(outgoing.endParagraphIndex) else { continue }
+            let end = NSMaxRange(ranges[outgoing.endParagraphIndex])
+            actualSections.insert(end)
+            if end > 0, text.character(at: end - 1) == 10 {
+                value.addAttribute(.ooxmlSectionBoundary, value: true, range: NSRange(location: end - 1, length: 1))
+            }
             // Same-column continuous text already flows without a control.
             if incoming.breakKind == .continuous,
                outgoing.pageLayout.resolvedColumns == incoming.pageLayout.resolvedColumns {
                 continue
             }
-            boundaries[NSMaxRange(ranges[outgoing.endParagraphIndex])] = (incoming.breakKind, incoming.id)
+            boundaries[end] = (incoming.breakKind, incoming.id)
         }
 
         // Skip the document start: its first paragraph is already on a new
@@ -657,6 +666,8 @@ enum OOXMLSectionProjection {
             control.removeValue(forKey: .ooxmlDrawingID)
             control.removeValue(forKey: .link)
             control.removeValue(forKey: .ooxmlPageBreakBefore)
+            if actualSections.contains(location) { control[.ooxmlSectionBoundary] = true }
+            else { control.removeValue(forKey: .ooxmlSectionBoundary) }
             control[.ooxmlSyntheticSectionBreak] = true
             control[.ooxmlSectionBreakKind] = boundary.kind.rawValue
             control[.ooxmlSectionIndex] = boundary.sectionID
