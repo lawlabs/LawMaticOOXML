@@ -128,5 +128,121 @@ struct OOXMLNextPageSectionBreakTests {
             }
         }
     }
+    private func edited(_ source:OOXMLPackage, xml:XMLDocument,
+                        extra:[String:Data]=[:]) throws -> OOXMLPackage {
+        var parts=source.parts
+        parts["word/document.xml"]=xml.xmlData(options:[.nodePreserveAll])
+        for (path,data) in extra {parts[path]=data}
+        return try OOXMLPackage(data:OOXMLPackage.createArchive(parts:parts))
+    }
+
+    private func cut(_ source:OOXMLPackage,caret:Int,text:String) throws -> OOXMLPackage {
+        let added=try source.insertingNextPageSectionBreak(atEditorUTF16Location:caret,editorText:text)
+        return try OOXMLPackage(data:added.data)
+    }
+
+    @Test("Deleting a Next Page break merges Unicode runs, keeps following page setup and explicit PAGE stories")
+    func removeKeepsPageSetupAndStories() throws {
+        let source=try fixture(body:"""
+        <w:p><w:r><w:t>LEAD</w:t></w:r></w:p>
+        <w:p><w:pPr><w:spacing w:after="80"/></w:pPr>
+        <w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">👩🏽‍💻  Left:</w:t></w:r>
+        <w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve"> Right </w:t></w:r></w:p>
+        <w:p><w:r><w:t>TAIL</w:t></w:r></w:p>
+        """,start:2)
+        let caret="LEAD\n👩🏽‍💻  Left:".utf16.count
+        let split=try cut(source,caret:caret,text:"LEAD\n👩🏽‍💻  Left: Right \nTAIL\n")
+        let xml=try main(split)
+        let following=try #require(try xml.nodes(forXPath:"//*[local-name()='body']/*[local-name()='sectPr']").first as? XMLElement)
+        let outgoing=try #require(try xml.nodes(forXPath:"//*[local-name()='pPr']/*[local-name()='sectPr']").first as? XMLElement)
+        for (i,ref) in ((outgoing.children ?? []).compactMap{$0 as? XMLElement}.filter{
+            ["headerReference","footerReference"].contains($0.localName ?? "")
+        }).enumerated() {
+            following.insertChild(try #require(ref.copy() as? XMLElement),at:i)
+        }
+        let margins=try #require(following.elements(forLocalName:"pgMar",uri:w).first)
+        margins.attributes?.first{$0.localName=="left"}?.stringValue="2160"
+        let number=try #require(following.elements(forLocalName:"pgNumType",uri:w).first)
+        number.attributes?.first{$0.localName=="start"}?.stringValue="5"
+        let right=try #require(try xml.nodes(forXPath:"//*[local-name()='body']/*[local-name()='p'][3]/*[local-name()='pPr']/*[local-name()='spacing']").first as? XMLElement)
+        right.attributes?.first{$0.localName=="after"}?.stringValue="170"
+        let input=try edited(split,xml:xml)
+        let result=try input.removingNextPageSectionBreak(atEditorUTF16Location:caret+1,
+             editorText:"LEAD\n👩🏽‍💻  Left:\n Right \nTAIL\n")
+        let saved=try OOXMLPackage(data:result.data)
+        #expect(result.normalizedCaret==caret)
+        #expect(saved.parts.keys.filter {saved.parts[$0] != input.parts[$0]}==["word/document.xml"])
+        #expect(try saved.documentLayout().sections.count==1)
+        #expect(try saved.documentLayout().primaryPageLayout.marginLeftPoints==108)
+        let controls=try saved.headerFooterCatalog()
+        #expect(controls.map(\.sourcePartPath)==["word/footer1.xml","word/header1.xml"])
+        let footer=try #require(controls.first{$0.region == .footer})
+        #expect(footer.sectionStartPageNumber==5 && footer.pageNumberRanges.count==1)
+        #expect(footer.replacingPageNumberFields(with:5).string=="5")
+        let actual=try main(saved)
+        #expect(try OOXMLDocumentXML(data:#require(saved.parts["word/document.xml"])).paragraphTexts ==
+                 ["LEAD","👩🏽‍💻  Left: Right ","TAIL"])
+        #expect(try actual.nodes(forXPath:"//*[local-name()='body']/*[local-name()='p'][2]//*[local-name()='b' or local-name()='i']").count==2)
+        #expect(try actual.nodes(forXPath:"//*[local-name()='pPr']/*[local-name()='sectPr']").isEmpty)
+        let spacing=try #require(try actual.nodes(forXPath:"//*[local-name()='body']/*[local-name()='p'][2]/*[local-name()='pPr']/*[local-name()='spacing']").first as? XMLElement)
+        #expect(spacing.attributes?.first{$0.localName=="after"}?.stringValue=="80")
+    }
+
+    @Test("An explicitly blank following footer masks the preceding PAGE; missing header stops inheriting")
+    func blankFooterMasksPreviousAndEmptySeam() throws {
+        let source=try fixture(body:"<w:p><w:r><w:t>A</w:t></w:r></w:p><w:p><w:r><w:t>B</w:t></w:r></w:p>",start:2)
+        let split=try cut(source,caret:2,text:"A\nB\n")
+        let xml=try main(split)
+        let final=try #require(try xml.nodes(forXPath:"//*[local-name()='body']/*[local-name()='sectPr']").first as? XMLElement)
+        final.insertChild(try XMLElement(xmlString:"<w:footerReference xmlns:w=\"\(w)\" xmlns:r=\"\(r)\" w:type=\"default\" r:id=\"blank\"/>"),at:0)
+        let relDoc=try XMLDocument(data:#require(split.parts["word/_rels/document.xml.rels"]))
+        try #require(relDoc.rootElement()).addChild(try XMLElement(xmlString:"<Relationship xmlns=\"\(rel)\" Id=\"blank\" Type=\"\(r)/footer\" Target=\"footer2.xml\"/>"))
+        let input=try edited(split,xml:xml,extra:[
+            "word/_rels/document.xml.rels":relDoc.xmlData,
+            "word/footer2.xml":Data("<w:ftr xmlns:w=\"\(w)\"><w:p/></w:ftr>".utf8)
+        ])
+        let result=try input.removingNextPageSectionBreak(atEditorUTF16Location:3,editorText:"A\n\nB\n")
+        let saved=try OOXMLPackage(data:result.data)
+        #expect(try OOXMLDocumentXML(data:#require(saved.parts["word/document.xml"])).paragraphTexts==["A","B"])
+        #expect(try saved.headerFooterCatalog().map(\.sourcePartPath)==["word/footer2.xml"])
+        #expect(saved.parts.keys.filter {saved.parts[$0] != input.parts[$0]}==["word/document.xml"])
+    }
+
+    @Test("Both linked next-page stories become explicit after direct removal, for an empty or nonempty seam")
+    func removeKeepsFullyLinkedPair() throws {
+        for (splitAt,broken) in [(0,"\nLEFT:RIGHT\n"),(5,"LEFT:\nRIGHT\n")] {
+            let source=try fixture(body:"<w:p><w:r><w:t>LEFT:RIGHT</w:t></w:r></w:p>",start:2)
+            let input=try cut(source,caret:splitAt,text:"LEFT:RIGHT\n")
+            let result=try input.removingNextPageSectionBreak(atEditorUTF16Location:splitAt+1,editorText:broken)
+            let saved=try OOXMLPackage(data:result.data)
+            #expect(try saved.headerFooterCatalog().map(\.sourcePartPath)==["word/footer1.xml","word/header1.xml"])
+            #expect(try OOXMLDocumentXML(data:#require(saved.parts["word/document.xml"])).paragraphTexts==["LEFT:RIGHT"])
+            #expect(saved.parts.keys.filter {saved.parts[$0] != input.parts[$0]}==["word/document.xml"])
+        }
+    }
+
+    @Test("Unsafe or stale locations cannot delete input, even near a real boundary")
+    func protectedSeamAndSpecialSection() throws {
+        let source=try fixture(body:"<w:p><w:r><w:t>LEFT:RIGHT</w:t></w:r></w:p>")
+        let split=try cut(source,caret:5,text:"LEFT:RIGHT\n")
+        #expect(throws:OOXMLRemoveNextPageSectionBreakError.protectedBoundary) {
+            try split.removingNextPageSectionBreak(atEditorUTF16Location:5,editorText:"LEFT:\nRIGHT\n")
+        }
+        let xml=try main(split)
+        let right=try #require(try xml.nodes(forXPath:"//*[local-name()='body']/*[local-name()='p'][2]").first as? XMLElement)
+        right.addChild(try XMLElement(xmlString:"<w:bookmarkStart xmlns:w=\"\(w)\" w:id=\"1\" w:name=\"protected\"/>"))
+        let protected=try edited(split,xml:xml)
+        #expect(throws:OOXMLRemoveNextPageSectionBreakError.protectedBoundary) {
+            try protected.removingNextPageSectionBreak(atEditorUTF16Location:6,editorText:"LEFT:\nRIGHT\n")
+        }
+        let specialXML=try main(split)
+        let final=try #require(try specialXML.nodes(forXPath:"//*[local-name()='body']/*[local-name()='sectPr']").first as? XMLElement)
+        final.addChild(try XMLElement(xmlString:"<w:titlePg xmlns:w=\"\(w)\"/>"))
+        let special=try edited(split,xml:specialXML)
+        #expect(throws:OOXMLRemoveNextPageSectionBreakError.unsupportedSections) {
+            try special.removingNextPageSectionBreak(atEditorUTF16Location:6,editorText:"LEFT:\nRIGHT\n")
+        }
+    }
+
 }
 #endif

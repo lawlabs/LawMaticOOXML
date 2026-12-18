@@ -117,6 +117,183 @@ extension OOXMLPackage {
     }
 }
 
+public enum OOXMLRemoveNextPageSectionBreakError: LocalizedError, Equatable {
+    case unsupportedSections
+    case protectedBoundary
+    case inconsistentFollowingSection
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedSections:
+            "Удаление доступно для одного разрыва со следующей страницы между двумя обычными разделами."
+        case .protectedBoundary:
+            "Рядом с разрывом есть разметка, которую нельзя безопасно объединить. Документ не изменён."
+        case .inconsistentFollowingSection:
+            "Не удалось сохранить параметры или колонтитулы следующего раздела. Документ не изменён."
+        }
+    }
+}
+
+public struct OOXMLRemovedNextPageSectionBreak {
+    public let data: Data
+    public let normalizedCaret: Int
+}
+
+extension OOXMLPackage {
+    /// Word removes the paragraph mark carrying the preceding section. The
+    /// section setup comes from the right, independently of paragraph
+    /// formatting or any surviving inline run properties.
+    public func removingNextPageSectionBreak(atEditorUTF16Location boundary: Int,
+                                              editorText: String) throws -> OOXMLRemovedNextPageSectionBreak {
+        guard let source=parts[Self.mainDocumentPath] else {throw OOXMLPackageError.missingMainDocument}
+        let unsupported=OOXMLRemoveNextPageSectionBreakError.unsupportedSections
+        let protected=OOXMLRemoveNextPageSectionBreakError.protectedBoundary
+        let inconsistent=OOXMLRemoveNextPageSectionBreakError.inconsistentFollowingSection
+        let sections=try documentLayout().sections
+        guard sections.count==2,sections[1].breakKind == .nextPage,
+              sections.allSatisfy({$0.pageLayout.resolvedColumns.count==1}),
+              try !headerFooterEvenAndOddEnabled(requireUnambiguous:true) else {throw unsupported}
+
+        let document=try XMLDocument(data:source,options:[.nodePreserveAll,.nodeLoadExternalEntitiesNever])
+        guard document.dtd==nil,let root=document.rootElement(),root.localName=="document",
+              let word=root.uri,[WordprocessingML.namespace,WordprocessingML.strictNamespace].contains(word),
+              let body=root.elements(forLocalName:"body",uri:word).first else {throw unsupported}
+        let sectionNodes=try document.nodes(forXPath:"//*[local-name()='sectPr']").compactMap{$0 as? XMLElement}
+        let paragraphs=try document.nodes(forXPath:"//*[local-name()='body']//*[local-name()='p']")
+            .compactMap{$0 as? XMLElement}
+        let index=sections[0].endParagraphIndex
+        guard sectionNodes.count==2,paragraphs.indices.contains(index),paragraphs.indices.contains(index+1),
+              sections[1].startParagraphIndex==index+1,
+              let leftProperties=sectionNodes[0].parent as? XMLElement,leftProperties.localName=="pPr",
+              leftProperties.uri==word,leftProperties.parent===paragraphs[index],
+              sectionNodes.allSatisfy({$0.uri==word}),
+              sectionNodes[1].parent===body,
+              (body.children ?? []).compactMap({$0 as? XMLElement}).last===sectionNodes[1]
+        else {throw unsupported}
+        let left=paragraphs[index],right=paragraphs[index+1],preceding=sectionNodes[0],following=sectionNodes[1]
+        guard left.uri==word,right.uri==word,left.parent===body,right.parent===body,
+              (body.children ?? []).compactMap({$0 as? XMLElement}).first(where:{$0.index>left.index})===right
+        else {throw protected}
+        do {
+            try SectionBreakXML.validateSection(preceding,word:word)
+            try SectionBreakXML.validateSection(following,word:word)
+        } catch {throw unsupported}
+        let leftStyle=leftProperties.elements(forLocalName:"pStyle",uri:word).first.flatMap{
+            Self.headerFooterWordAttribute($0,"val")
+        }
+        let rightStyle=right.elements(forLocalName:"pPr",uri:word).first?.elements(forLocalName:"pStyle",uri:word).first.flatMap{
+            Self.headerFooterWordAttribute($0,"val")
+        }
+
+        let baseline=try OOXMLDocumentXML(data:source).paragraphTexts
+        func same(_ a:[String],_ b:[String])->Bool {
+            a.count==b.count && zip(a,b).allSatisfy{$0.utf16.elementsEqual($1.utf16)}
+        }
+        let projected=OOXMLDocumentXML.editorParagraphTexts(editorText)
+        guard paragraphs.count==baseline.count,same(projected,baseline) else {throw OOXMLPackageError.unsafeTextMapping}
+        guard baseline[index].isEmpty || baseline[index+1].isEmpty || leftStyle==rightStyle else {throw protected}
+        let expectedBoundary=baseline.prefix(index+1).reduce(0){$0+$1.utf16.count+1}
+        guard boundary==expectedBoundary else {throw protected}
+        // A field begun before the seam must not gain a different result
+        // paragraph by merging the boundary, even if its controls are elsewhere.
+        var fieldDepth=0
+        for child in (body.children ?? []).compactMap({$0 as? XMLElement}) where child.index<left.index {
+            for field in try child.nodes(forXPath:".//*[local-name()='fldChar']").compactMap({$0 as? XMLElement}) {
+                guard field.uri==word else {throw protected}
+                switch Self.headerFooterWordAttribute(field,"fldCharType") {
+                case "begin":fieldDepth+=1
+                case "separate":guard fieldDepth>0 else {throw protected}
+                case "end":guard fieldDepth>0 else {throw protected};fieldDepth-=1
+                default:throw protected
+                }
+            }
+        }
+        guard fieldDepth==0 else {throw protected}
+
+        let priorRefs=try validatedNextPageRemovalStories(in:preceding,word:word)
+        let nextRefs=try validatedNextPageRemovalStories(in:following,word:word)
+        let actualStories=try headerFooterCatalog().filter{$0.sectionID==1}
+        func paths(_ content:[OOXMLHeaderFooterContent])->[String:String] {
+            Dictionary(uniqueKeysWithValues:content.map{("\($0.region.rawValue)Reference:\($0.variant.rawValue)",$0.sourcePartPath)})
+        }
+        let effectiveBefore=priorRefs.merging(nextRefs){_,next in next}.mapValues(\.path)
+        guard paths(actualStories)==effectiveBefore else {throw inconsistent}
+        let defaultNames:Set<String>=["headerReference:default","footerReference:default"]
+        let precedingDefaults=Set(priorRefs.keys).intersection(defaultNames)
+        let followingDefaults=Set(nextRefs.keys).intersection(defaultNames)
+        let inheritedDefaults=precedingDefaults.subtracting(followingDefaults)
+        // Word keeps owned stories. When both defaults are linked, its
+        // first-section result materializes their earlier references. With
+        // the observed mixed configuration (linked header and an explicitly
+        // blank owned footer), the missing header stays missing instead.
+        // This was verified for both empty boundaries and a prose join.
+        var wanted=nextRefs
+        if !inheritedDefaults.isEmpty {
+            let onlyDefaults=priorRefs.count==precedingDefaults.count && nextRefs.count==followingDefaults.count
+            guard onlyDefaults else {throw unsupported}
+            if followingDefaults.isEmpty {
+                for key in inheritedDefaults.sorted() {
+                    guard let prior=priorRefs[key],let reference=prior.node.copy() as? XMLElement else {throw inconsistent}
+                    let position=(following.children ?? []).compactMap{$0 as? XMLElement}.first(where:{
+                        $0.localName != "headerReference" && $0.localName != "footerReference"
+                    })?.index ?? following.childCount
+                    following.insertChild(reference,at:position)
+                    wanted[key]=(reference,prior.path)
+                }
+            } else {
+                guard followingDefaults==["footerReference:default"],
+                      inheritedDefaults==["headerReference:default"],
+                      let path=nextRefs["footerReference:default"]?.path,
+                      let blank=parts[path],try SectionBreakXML.isExplicitBlankFooter(blank,word:word)
+                else {throw unsupported}
+            }
+        }
+        let wantedPaths=wanted.mapValues(\.path)
+        try OOXMLDocumentXML.materializeLiteralSpaceNodes(in:document)
+        preceding.detach()
+        let leftRuns=try SectionBreakXML.mergeRuns(left,expecting:baseline[index],word:word)
+        let rightRuns=try SectionBreakXML.mergeRuns(right,expecting:baseline[index+1],word:word)
+        if baseline[index].isEmpty {
+            // A bare boundary paragraph is not a paragraph style donor.
+            let rightChildren=(right.children ?? []).compactMap{$0 as? XMLElement}
+            let start=rightRuns.first?.index ?? rightChildren.last.map{$0.index+1} ?? 0
+            for (i,node) in leftRuns.enumerated() {
+                node.detach()
+                right.insertChild(node,at:start+i)
+            }
+            left.detach()
+        } else {
+            // Native forward Delete retains the left paragraph's alignment,
+            // indent and spacing, but the final paragraph mark is the right
+            // one's. Runs themselves are moved without recreating formatting.
+            let leftRunProperties=leftProperties.elements(forLocalName:"rPr",uri:word).first
+            let rightMark=right.elements(forLocalName:"pPr",uri:word).first?.elements(forLocalName:"rPr",uri:word).first
+            leftRunProperties?.detach()
+            if let rightMark {
+                rightMark.detach()
+                leftProperties.addChild(rightMark)
+            }
+            for node in rightRuns {
+                node.detach()
+                left.addChild(node)
+            }
+            right.detach()
+        }
+        let changed=document.xmlData(options:[.nodePreserveAll])
+        var expected=baseline
+        expected.replaceSubrange(index...(index+1),with:[baseline[index]+baseline[index+1]])
+        guard same(try OOXMLDocumentXML(data:changed).paragraphTexts,expected) else {
+            throw OOXMLPackageError.unsafeTextMapping
+        }
+        let data=try dataByUpdatingParts(updating:[Self.mainDocumentPath:changed])
+        let result=try OOXMLPackage(data:data)
+        let finalLayout=try result.documentLayout()
+        guard finalLayout.sections.count==1,finalLayout.primaryPageLayout==sections[1].pageLayout,
+              try paths(result.headerFooterCatalog())==wantedPaths else {throw inconsistent}
+        return .init(data:data,normalizedCaret:boundary-1)
+    }
+}
+
 enum SectionBreakXML {
     static func element(_ name: String, word: String) throws -> XMLElement {
         try XMLElement(xmlString: "<w:\(name) xmlns:w=\"\(word)\"/>")
@@ -194,6 +371,69 @@ enum SectionBreakXML {
                 throw protected
             }
         }
+    }
+
+    static func isExplicitBlankFooter(_ data:Data,word:String) throws -> Bool {
+        let doc=try XMLDocument(data:data,options:[.nodePreserveAll,.nodeLoadExternalEntitiesNever])
+        guard doc.dtd==nil,let root=doc.rootElement(),root.uri==word,root.localName=="ftr",
+              let paragraphs=try? nodes(root,word:word,allowed:["p"]),paragraphs.count==1,
+              let content=try? nodes(paragraphs[0],word:word,allowed:["pPr","r"]),
+              content.filter({$0.localName=="pPr"}).count<=1 else {return false}
+        for child in content {
+            if child.localName=="pPr" {
+                guard let props=try? nodes(child,word:word,allowed:["pStyle","spacing","jc","ind","widowControl","rPr"]),
+                      props.allSatisfy({$0.localName=="rPr" || $0.childCount==0}) else {return false}
+                for mark in props where mark.localName=="rPr" {
+                    do {try checkRunProperties(mark,word:word)} catch {return false}
+                }
+            } else {
+                guard let run=try? nodes(child,word:word,allowed:["rPr","t"]) else {return false}
+                for leaf in run {
+                    if leaf.localName=="rPr" {
+                        do {try checkRunProperties(leaf,word:word)} catch {return false}
+                    } else if !(leaf.children ?? []).allSatisfy({$0.kind == .text})
+                                || !OOXMLDocumentXML.literalWordText(in:leaf).isEmpty {return false}
+                }
+            }
+        }
+        return true
+    }
+
+    static func mergeRuns(_ paragraph:XMLElement,expecting literal:String,word:String) throws -> [XMLElement] {
+        let propertiesError=OOXMLRemoveNextPageSectionBreakError.protectedBoundary
+        let pieces:[XMLElement]
+        do {pieces=try nodes(paragraph,word:word,allowed:["pPr","r"])}
+        catch {throw propertiesError}
+        guard pieces.dropFirst().allSatisfy({$0.localName != "pPr"}),
+              (paragraph.attributes ?? []).allSatisfy({
+                  ($0.uri==word && ($0.localName ?? "").hasPrefix("rsid"))
+                  || ($0.uri==word14 && ["paraId","textId"].contains($0.localName ?? ""))
+              }) else {throw propertiesError}
+        do {
+            if let properties=pieces.first,properties.localName=="pPr" {try checkParagraphProperties(properties,word:word)}
+            let runs=pieces.filter{$0.localName=="r"}
+            var text=""
+            for run in runs {
+                let children=try nodes(run,word:word,allowed:["rPr","t"])
+                guard children.dropFirst().allSatisfy({$0.localName != "rPr"}),
+                      (run.attributes ?? []).allSatisfy({$0.uri==word && ($0.localName ?? "").hasPrefix("rsid")})
+                else {throw propertiesError}
+                if let p=children.first,p.localName=="rPr" {try checkRunProperties(p,word:word)}
+                for leaf in children where leaf.localName=="t" {
+                    guard (leaf.children ?? []).allSatisfy({$0.kind == .text}),
+                          (leaf.attributes ?? []).allSatisfy({
+                              $0.localName=="space" && ($0.uri==xmlNamespace || $0.name=="xml:space")
+                          }) else {throw propertiesError}
+                    let value=OOXMLDocumentXML.literalWordText(in:leaf)
+                    guard !value.unicodeScalars.contains(where:{
+                        CharacterSet.newlines.contains($0) || $0.value<0x20 || $0.value==0xfffc
+                    }) else {throw propertiesError}
+                    text+=value
+                }
+            }
+            guard text.utf16.elementsEqual(literal.utf16) else {throw propertiesError}
+            return runs
+        } catch {throw propertiesError}
     }
 
     static func split(_ paragraph: XMLElement, at offset: Int, literal: NSString, word: String,

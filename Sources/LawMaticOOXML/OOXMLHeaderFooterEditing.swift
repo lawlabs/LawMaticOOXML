@@ -471,6 +471,42 @@ private struct SimpleStoryTarget {
     }
 }
 
+extension OOXMLPackage {
+    func validatedNextPageRemovalStories(in section:XMLElement,word:String)
+      throws -> [String:(node:XMLElement,path:String)] {
+        let invalid=OOXMLRemoveNextPageSectionBreakError.inconsistentFollowingSection
+        let office=word==WordprocessingML.strictNamespace
+            ? SimpleStoryTarget.strictRelationships:SimpleStoryTarget.transitionalRelationships
+        let refs=(section.children ?? []).compactMap{$0 as? XMLElement}
+            .filter{["headerReference","footerReference"].contains($0.localName ?? "")}
+        guard !refs.isEmpty else {return [:]}
+        guard let data=parts[SimpleStoryTarget.relationshipPath],
+              let root=try SimpleStoryTarget.xml(data).rootElement(),
+              root.uri==SimpleStoryTarget.packageRelationships,root.localName=="Relationships" else {throw invalid}
+        var result:[String:(node:XMLElement,path:String)]=[:]
+        let relations=root.elements(forLocalName:"Relationship",uri:SimpleStoryTarget.packageRelationships)
+        for ref in refs {
+            guard let name=ref.localName,ref.uri==word,
+                  let variant=Self.headerFooterWordAttribute(ref,"type"),
+                  ["default","first","even"].contains(variant),
+                  let id=(ref.attributes ?? []).filter({$0.uri==office && $0.localName=="id"}).only?.stringValue,
+                  (ref.attributes ?? []).count==2 else {throw invalid}
+            let region=String(name.dropLast("Reference".count))
+            let key=name+":"+variant
+            guard result[key]==nil,
+                  let relation=relations.filter({$0.attribute(forName:"Id")?.stringValue==id}).only,
+                  relation.attribute(forName:"Type")?.stringValue==office+"/"+region,
+                  let path=SimpleStoryTarget.targetPath(relation,from:SimpleStoryTarget.relationshipPath),
+                  path.hasPrefix("word/"),path.hasSuffix(".xml"),
+                  let canonical=parts.keys.filter({SimpleStoryTarget.partKey($0)==SimpleStoryTarget.partKey(path)}).only,
+                  canonical==path,let story=parts[path],let element=try SimpleStoryTarget.xml(story).rootElement(),
+                  element.uri==word,element.localName==(region=="header" ? "hdr":"ftr") else {throw invalid}
+            result[key]=(ref,path)
+        }
+        return result
+    }
+}
+
 private extension SimpleStoryTarget {
     func emptyStoryData() -> Data {
         let name = region == .header ? "hdr" : "ftr"
