@@ -534,5 +534,74 @@ struct OOXMLHeaderFooterEditingTests {
         }
     }
 
+    @Test("Next-page decimal sections continue or restart at their independent authored start")
+    func pageNumberOriginsArePerSection() throws {
+        for start in [nil, 0, 5, Int(UInt32.max)] as [Int?] {
+            let knobs = start.map { "<w:pgNumType w:start=\"\($0)\"/>" } ?? ""
+            let source = try linkedFixture(secondKnobs: knobs)
+            let layout = try source.documentLayout()
+            let origin = try #require(layout.pageNumberOrigin(forSection: 1))
+            #expect(origin.sectionIndex == (start == nil ? 0 : 1))
+            #expect(origin.start == (start ?? 2))
+            let stories = try source.headerFooterCatalog().filter { $0.region == .footer }
+            #expect(stories.map(\.pageNumberRanges.count) == [1, 1])
+            #expect(stories.map(\.attributedString.string) == ["Page 97", "Page 97"])
+            #expect(stories[1].replacingPageNumberFields(with: origin.start).string == "Page \(origin.start)")
+            #expect(try OOXMLPackage(data: source.originalData).parts == source.parts)
+        }
+    }
+
+    @Test("A section with no stories still supplies the restart for a later ordinary PAGE")
+    func storylessRestartAndOtherFieldCache() throws {
+        let sections = """
+        <w:p><w:pPr><w:sectPr><w:pgNumType w:start="2"/></w:sectPr></w:pPr><w:r><w:t>FIRST</w:t></w:r></w:p>
+        <w:p><w:pPr><w:sectPr><w:pgNumType w:start="8"/></w:sectPr></w:pPr><w:r><w:t>NO STORIES</w:t></w:r></w:p>
+        <w:p><w:r><w:t>FINAL</w:t></w:r></w:p>
+        <w:sectPr><w:footerReference w:type="default" r:id="footer"/></w:sectPr>
+        """
+        let footer = """
+        <w:ftr xmlns:w="\(w)"><w:p>
+        <w:fldSimple w:instr="PAGE"><w:r><w:t>97</w:t></w:r></w:fldSimple>
+        <w:r><w:t xml:space="preserve"> / </w:t></w:r>
+        <w:fldSimple w:instr="NUMPAGES"><w:r><w:t>88</w:t></w:r></w:fldSimple>
+        </w:p></w:ftr>
+        """
+        let source = try fixture(section: sections, relationships: relation("footer", "footer", "footer.xml"),
+                                 extra: ["word/footer.xml": footer])
+        let layout = try source.documentLayout()
+        let origin = try #require(layout.pageNumberOrigin(forSection: 2))
+        #expect(origin.sectionIndex == 1 && origin.start == 8)
+        let stories = try source.headerFooterCatalog()
+        #expect(stories.map(\.sectionID) == [2])
+        #expect(stories.first?.attributedString.string == "97 / 88")
+        #expect(stories.first?.replacingPageNumberFields(with: 9).string == "9 / 88")
+        #expect(source.parts["word/footer.xml"] == Data(footer.utf8))
+    }
+
+    @Test("Ambiguous shared/filler topology, unsupported formats and unverified duplex resets keep caches")
+    func ambiguousStoryNumbersRemainCached() throws {
+        let even = ["word/settings.xml": "<w:settings xmlns:w=\"\(w)\"><w:evenAndOddHeaders/></w:settings>"]
+        let modes = [
+            try linkedFixture(type: "continuous"),
+            try linkedFixture(type: "evenPage"),
+            try linkedFixture(type: "oddPage"),
+            try linkedFixture(type: "nextColumn"),
+            try linkedFixture(type: "unrecognized"),
+            try linkedFixture(secondKnobs: #"<w:pgNumType w:fmt="upperRoman" w:start="5"/>"#),
+            try linkedFixture(secondKnobs: #"<w:pgNumType w:start="4294967296"/>"#),
+            try linkedFixture(secondKnobs: #"<w:pgNumType w:start="5"/>"#, extras: even)
+        ]
+        for source in modes {
+            let origin = try source.documentLayout().pageNumberOrigin(forSection: 1)
+            #expect(origin == nil)
+            let footer = try #require(source.headerFooterCatalog().first { $0.sectionID == 1 && $0.region == .footer })
+            #expect(footer.pageNumberRanges.isEmpty)
+            #expect(footer.replacingPageNumberFields(with: 55).string == "Page 97")
+        }
+        let title = try linkedFixture(secondKnobs: "<w:titlePg/>", extras: even)
+        #expect(try title.documentLayout().pageNumberOrigin(forSection: 1)?.start == 2)
+        #expect(try title.headerFooterCatalog().first { $0.sectionID == 1 && $0.region == .footer }?.titlePageEnabled == true)
+    }
+
 }
 #endif

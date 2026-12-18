@@ -92,6 +92,14 @@ public struct OOXMLPageLayout: Equatable, Sendable {
     }
 }
 
+/// Authored decimal numbering, independent of whether the section has any
+/// header/footer. Unsupported number formats are never rendered as decimals.
+public enum OOXMLSectionPageNumbering: Equatable, Sendable {
+    case continues
+    case restarts(at: Int)
+    case preservesCachedValue
+}
+
 public struct OOXMLSectionLayout: Equatable, Sendable, Identifiable {
     public enum BreakKind: String, Sendable {
         case continuous
@@ -107,26 +115,31 @@ public struct OOXMLSectionLayout: Equatable, Sendable, Identifiable {
     /// How this section begins relative to the preceding section.
     public let breakKind: BreakKind
     public let pageLayout: OOXMLPageLayout
+    public let pageNumbering: OOXMLSectionPageNumbering
 
     public init(
         id: Int,
         startParagraphIndex: Int,
         endParagraphIndex: Int,
         breakKind: BreakKind,
-        pageLayout: OOXMLPageLayout
+        pageLayout: OOXMLPageLayout,
+        pageNumbering: OOXMLSectionPageNumbering = .continues
     ) {
         self.id = id
         self.startParagraphIndex = startParagraphIndex
         self.endParagraphIndex = endParagraphIndex
         self.breakKind = breakKind
         self.pageLayout = pageLayout
+        self.pageNumbering = pageNumbering
     }
 }
 
 public struct OOXMLDocumentLayout: Equatable, Sendable {
     public let sections: [OOXMLSectionLayout]
+    private let verifiedSectionTopology: Bool
 
-    public init(sections: [OOXMLSectionLayout]) {
+    public init(sections: [OOXMLSectionLayout], verifiedSectionTopology: Bool = true) {
+        self.verifiedSectionTopology = verifiedSectionTopology
         self.sections = sections.isEmpty
             ? [OOXMLSectionLayout(
                 id: 0,
@@ -136,6 +149,33 @@ public struct OOXMLDocumentLayout: Equatable, Sendable {
                 pageLayout: .a4
             )]
             : sections
+    }
+
+    public struct PageNumberOrigin: Equatable, Sendable {
+        public let sectionIndex: Int
+        public let start: Int
+    }
+
+    /// The supported page-owner rule is unambiguous: every later section
+    /// starts on its own physical sheet. A shared continuous page or an
+    /// automatically inserted parity sheet still keeps its original caches.
+    public var supportsSequentialStoryPageNumbering: Bool {
+        guard verifiedSectionTopology else { return false }
+        if sections.count == 1 { return true }
+        return sections.dropFirst().allSatisfy { $0.breakKind == .nextPage }
+            && sections.allSatisfy { $0.pageLayout.resolvedColumns.count == 1 }
+    }
+
+    public func pageNumberOrigin(forSection index: Int) -> PageNumberOrigin? {
+        guard supportsSequentialStoryPageNumbering, sections.indices.contains(index) else { return nil }
+        for previous in stride(from: index, through: 0, by: -1) {
+            switch sections[previous].pageNumbering {
+            case let .restarts(start): return .init(sectionIndex: previous, start: start)
+            case .preservesCachedValue: return nil
+            case .continues: break
+            }
+        }
+        return .init(sectionIndex: 0, start: 1)
     }
 
     public static let a4 = OOXMLDocumentLayout(sections: [])
@@ -165,7 +205,11 @@ extension OOXMLPackage {
         guard let data = parts[Self.mainDocumentPath] else {
             throw OOXMLPackageError.missingMainDocument
         }
-        let document = try XMLDocument(data: data, options: [.nodePreserveAll])
+        let document = try XMLDocument(data: data, options: [.nodePreserveAll, .nodeLoadExternalEntitiesNever])
+        let root = document.rootElement()
+        let body = root?.children?.compactMap { $0 as? XMLElement }.first { $0.localName == "body" && $0.uri == root?.uri }
+        var wellFormed = document.dtd == nil && root?.localName == "document" && body != nil
+        var recognizedSections = 0
         let paragraphs = try document.nodes(
             forXPath: "//*[local-name()='body']//*[local-name()='p']"
         ).compactMap { $0 as? XMLElement }
@@ -175,6 +219,9 @@ extension OOXMLPackage {
         var inheritedLayout = OOXMLPageLayout.a4
         for (paragraphIndex, paragraph) in paragraphs.enumerated() {
             guard let section = paragraph.lmChild("pPr")?.lmChild("sectPr") else { continue }
+            recognizedSections += 1
+            if paragraph.parent !== body || section.uri != root?.uri
+                || !Self.hasKnownStoryBreakKind(section) { wellFormed = false }
             let layout = Self.readPageLayout(section, inherited: inheritedLayout)
             sections.append(
                 OOXMLSectionLayout(
@@ -182,7 +229,8 @@ extension OOXMLPackage {
                     startParagraphIndex: startParagraph,
                     endParagraphIndex: paragraphIndex,
                     breakKind: Self.breakKind(section),
-                    pageLayout: layout
+                    pageLayout: layout,
+                    pageNumbering: Self.readStoryPageNumbering(section)
                 )
             )
             inheritedLayout = layout
@@ -193,6 +241,10 @@ extension OOXMLPackage {
             forXPath: "/*[local-name()='document']/*[local-name()='body']/*[local-name()='sectPr']"
         ).last as? XMLElement
         if let finalSection {
+            recognizedSections += 1
+            let last = (body?.children ?? []).compactMap { $0 as? XMLElement }.last
+            if finalSection !== last || finalSection.uri != root?.uri || !Self.hasKnownStoryBreakKind(finalSection) ||
+                (!sections.isEmpty && startParagraph >= paragraphs.count) { wellFormed = false }
             let layout = Self.readPageLayout(finalSection, inherited: inheritedLayout)
             sections.append(
                 OOXMLSectionLayout(
@@ -200,7 +252,8 @@ extension OOXMLPackage {
                     startParagraphIndex: startParagraph,
                     endParagraphIndex: max(startParagraph, paragraphs.count - 1),
                     breakKind: Self.breakKind(finalSection),
-                    pageLayout: layout
+                    pageLayout: layout,
+                    pageNumbering: Self.readStoryPageNumbering(finalSection)
                 )
             )
         } else if sections.isEmpty {
@@ -214,7 +267,46 @@ extension OOXMLPackage {
                 )
             )
         }
-        return OOXMLDocumentLayout(sections: sections)
+        let allSectionNodes = try document.nodes(forXPath: "//*[local-name()='sectPr']").count
+        let laterRestart = sections.dropFirst().contains {
+            if case .restarts = $0.pageNumbering { return true }
+            return false
+        }
+        // Native Word can insert an implicit blank parity sheet even at
+        // nextPage when a later restart and different even/odd stories occur
+        // together. Do not recalculate with the wrong physical assignment.
+        let requiresUnverifiedParity = laterRestart &&
+            (try? headerFooterEvenAndOddEnabled(requireUnambiguous: true)) != false
+        let validated = wellFormed && recognizedSections == allSectionNodes
+            && (sections.count <= 1 || finalSection != nil) && !requiresUnverifiedParity
+        return OOXMLDocumentLayout(sections: sections, verifiedSectionTopology: validated)
+    }
+
+    private static func hasKnownStoryBreakKind(_ section: XMLElement) -> Bool {
+        let types = (section.children ?? []).compactMap { $0 as? XMLElement }.filter { $0.localName == "type" }
+        guard !types.isEmpty else { return true }
+        guard types.count == 1, let type = types.first, type.uri == section.uri,
+              let value = headerFooterWordAttribute(type, "val") else { return false }
+        return OOXMLSectionLayout.BreakKind(rawValue: value) != nil
+    }
+
+    private static func readStoryPageNumbering(_ section: XMLElement) -> OOXMLSectionPageNumbering {
+        let declarations = (section.children ?? []).compactMap { $0 as? XMLElement }
+            .filter { $0.localName == "pgNumType" }
+        guard !declarations.isEmpty else { return .continues }
+        guard declarations.count == 1, let declaration = declarations.first,
+              declaration.uri == section.uri,
+              (declaration.children ?? []).allSatisfy({
+                  $0.kind == .text && ($0.stringValue ?? "").allSatisfy(\.isWhitespace)
+              }),
+              (declaration.attributes ?? []).allSatisfy({
+                  $0.uri == section.uri && ["fmt", "start"].contains($0.localName ?? "")
+              }),
+              (headerFooterWordAttribute(declaration, "fmt") ?? "decimal") == "decimal"
+        else { return .preservesCachedValue }
+        guard let raw = headerFooterWordAttribute(declaration, "start") else { return .continues }
+        guard let value = UInt32(raw) else { return .preservesCachedValue }
+        return .restarts(at: Int(value))
     }
 
     private static func readPageLayout(

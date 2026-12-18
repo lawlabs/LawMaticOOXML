@@ -439,6 +439,7 @@ enum SectionBreakXML {
     static func split(_ paragraph: XMLElement, at offset: Int, literal: NSString, word: String,
                       acceptingToken: ((XMLElement) -> String?)? = nil)
         throws -> (left: XMLElement, right: XMLElement) {
+        guard !PenaltyML.protectsSeam(paragraph) else { throw OOXMLPenaltyCalculationError.protectedDestination }
         let pieces = try nodes(paragraph, word: word, allowed: ["pPr", "r"])
         guard let parent = paragraph.parent as? XMLElement,
               pieces.dropFirst().allSatisfy({ $0.localName != "pPr" }),

@@ -142,6 +142,10 @@ struct OOXMLDocumentXML {
     var plainParagraphTexts: [String] { paragraphs.map(\.plainText) }
     var appKitPlainParagraphTexts: [String] { paragraphs.map(\.appKitPlainText) }
 
+    var protectedPenaltyParagraphs: Set<Int> {
+        Set(paragraphs.indices.filter { PenaltyML.protectsSeam(paragraphs[$0].element) })
+    }
+
     private static func contentElements(in paragraph: XMLElement) -> [XMLElement] {
         let supported: Set<String> = ["t", "drawing", "tab", "br", "cr"]
         var result: [XMLElement] = []
@@ -176,18 +180,40 @@ struct OOXMLDocumentXML {
         }
 
         if originalParagraphs.count != editedParagraphs.count {
-            return try applyingStructuralParagraphChange(
+            let protectedBefore = try PenaltyML.controls(in: document).filter {
+                PenaltyML.rawTag($0)?.hasPrefix(PenaltyML.prefix) == true
+            }.map(PenaltyML.signature)
+            let knownBefore: [OOXMLPenaltyCalculation] = protectedBefore.isEmpty ? [] :
+                try PenaltyML.Inventory(parts: [OOXMLPackage.mainDocumentPath: document.xmlData(options: [.nodePreserveAll])])
+                    .groups.map(\.descriptor)
+            let rebuilt = try applyingStructuralParagraphChange(
                 originalParagraphs: originalParagraphs,
                 editedParagraphs: editedParagraphs,
                 editedSnapshot: edited
             )
+            if !protectedBefore.isEmpty {
+                let after = try PenaltyML.controls(in: PenaltyML.parse(rebuilt)).filter {
+                    PenaltyML.rawTag($0)?.hasPrefix(PenaltyML.prefix) == true
+                }.map(PenaltyML.signature)
+                let knownAfter = try PenaltyML.Inventory(parts: [OOXMLPackage.mainDocumentPath: rebuilt])
+                    .groups.map(\.descriptor)
+                guard after == protectedBefore, knownAfter == knownBefore else {
+                    throw OOXMLPenaltyCalculationError.unsupportedCalculation
+                }
+            }
+            return rebuilt
         }
 
+        let protectedCalculations = protectedPenaltyParagraphs
         var originalGlobalUTF16Offset = 0
         var editedGlobalUTF16Offset = 0
         for index in paragraphs.indices {
             let paragraph = paragraphs[index]
             let newText = editedParagraphs[index]
+            if protectedCalculations.contains(index),
+               !Self.sameUTF16(paragraph.text, newText) || original.paragraphStyle(at: index) != edited.paragraphStyle(at: index) {
+                throw OOXMLPenaltyCalculationError.unsupportedCalculation
+            }
             guard Self.objectCharacters(in: paragraph.text) == Self.objectCharacters(in: newText) else {
                 throw OOXMLPackageError.unsafeDrawingEdit
             }
@@ -255,6 +281,9 @@ struct OOXMLDocumentXML {
                     unchanged: unchanged
                 )
                 return SlotUpdate(slot: slot, text: value, unchanged: unchanged, pieces: pieces)
+            }
+            if protectedCalculations.contains(index), updates.contains(where: \.changesFormatting) {
+                throw OOXMLPenaltyCalculationError.unsupportedCalculation
             }
             // All text slots of a mixed run must be mapped before any of its
             // original DOM nodes move. A per-slot split can detach later slots.
@@ -639,7 +668,7 @@ struct OOXMLDocumentXML {
         let newEnd = editedParagraphs.count - suffixCount
         let affected = Array(paragraphs[prefixCount..<oldEnd])
 
-        guard affected.allSatisfy(\.isStructurallySimple) else {
+        guard affected.allSatisfy({ $0.isStructurallySimple && !PenaltyML.protectsSeam($0.element) }) else {
             throw OOXMLPackageError.unsafeStructuralParagraphEdit
         }
 

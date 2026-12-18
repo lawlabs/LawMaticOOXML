@@ -90,6 +90,7 @@ extension OOXMLPackage {
         let sections = paragraphSections + (finalSection.map { [$0] } ?? [])
         let evenAndOddPagesEnabled = try headerFooterEvenAndOddEnabled()
 
+        let numberingLayout = try documentLayout()
         let linkedNumbering = sections.count == 2 ? try? linkedDefaultHeaderFooterNumbering() : nil
         var inherited: [String: String] = [:]
         var result: [OOXMLHeaderFooterContent] = []
@@ -115,8 +116,8 @@ extension OOXMLPackage {
                       let data = parts[sourcePath] else { continue }
                 let project = try Self.headerFooterAttributedString(
                     data,
-                    resolvePageFields: (sections.count == 1 && Self.supportsPlainArabicPageNumber(section))
-                        || (linkedNumbering != nil && variant == .default),
+                    resolvePageFields: sections.count == numberingLayout.sections.count
+                        && numberingLayout.pageNumberOrigin(forSection: sectionID) != nil,
                     hasStyles: parts["word/styles.xml"] != nil
                 )
                 result.append(OOXMLHeaderFooterContent(

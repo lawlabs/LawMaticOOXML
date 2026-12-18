@@ -489,6 +489,7 @@ extension OOXMLPackage {
         }
 
         let anchor = paragraphs[paragraphIndex]
+        guard !PenaltyML.protectsSeam(anchor) else { throw OOXMLPenaltyCalculationError.protectedDestination }
         guard let parent = anchor.parent as? XMLElement,
               parent.lmTableLocalName == "body" || parent.lmTableLocalName == "tc",
               let anchorIndex = parent.children?.firstIndex(where: { $0 === anchor }) else {
@@ -535,6 +536,7 @@ extension OOXMLPackage {
             throw OOXMLPackageError.unsupportedTableStructureEdit
         }
         let table = tables[tableIndex]
+        guard !PenaltyML.containsTag(table) else { throw OOXMLPenaltyCalculationError.protectedDestination }
         guard let grid = table.lmTableChild("tblGrid") else {
             throw OOXMLPackageError.unsupportedTableStructureEdit
         }
@@ -868,6 +870,7 @@ extension OOXMLPackage {
             throw OOXMLPackageError.unsupportedTableStructureEdit
         }
         let table = tables[tableIndex]
+        guard !PenaltyML.containsTag(table) else { throw OOXMLPenaltyCalculationError.protectedDestination }
         let gridColumns = grid.children?.compactMap { $0 as? XMLElement }
             .filter { $0.lmTableLocalName == "gridCol" } ?? []
         let rows = table.children?.compactMap { $0 as? XMLElement }
@@ -1016,6 +1019,7 @@ extension OOXMLPackage {
             throw OOXMLPackageError.unsupportedTableStructureEdit
         }
         let table = tables[tableIndex]
+        guard !PenaltyML.containsTag(table) else { throw OOXMLPenaltyCalculationError.protectedDestination }
         let gridColumns = grid.children?.compactMap { $0 as? XMLElement }
             .filter { $0.lmTableLocalName == "gridCol" } ?? []
         let rows = table.children?.compactMap { $0 as? XMLElement }

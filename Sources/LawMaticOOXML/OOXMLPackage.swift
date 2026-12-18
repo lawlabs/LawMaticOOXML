@@ -195,6 +195,21 @@ public struct OOXMLPackage: @unchecked Sendable {
         }
 
 
+        let protectedPenalty = document.protectedPenaltyParagraphs
+        if !protectedPenalty.isEmpty {
+            let normalized = OOXMLDocumentXML.editorParagraphTexts(mutable.string)
+            guard PenaltyML.same(normalized, document.paragraphTexts) else { throw OOXMLPackageError.unsafeTextMapping }
+            var start = 0
+            for (index, line) in normalized.enumerated() {
+                let length = min(line.utf16.count + 1, mutable.length - start)
+                if length > 0, protectedPenalty.contains(index) {
+                    mutable.addAttribute(.ooxmlPenaltyParagraph, value: true,
+                                         range: NSRange(location: start, length: length))
+                }
+                start += length
+            }
+        }
+
         let syntheticPageBreakLocations = OOXMLSectionProjection.insertPageBreakControls(
             documentLayout,
             into: mutable
@@ -354,7 +369,7 @@ public struct OOXMLPackage: @unchecked Sendable {
             ("drawings", Self.mainDocumentPath, "<w:drawing", "Изображения", "Изображения читаются из DrawingML; неподдерживаемые форматы показываются точными заглушками."),
             ("math", Self.mainDocumentPath, "<m:oMath", "Формулы", "Формулы сохраняются как исходный OOXML и пока не редактируются."),
             ("tracked-changes", Self.mainDocumentPath, "<w:ins", "Исправления", "Существующие исправления сохраняются; принятие и отклонение ещё не подключено."),
-            ("content-controls", Self.mainDocumentPath, "<w:sdt", "Поля документа", "Content Controls сохраняются; визуальное управление ими будет добавлено отдельно."),
+            ("content-controls", Self.mainDocumentPath, "<w:sdt", "Поля документа", "Поля сохраняются. Поддерживаемые поля пеней меняются во вкладке «Расчёты»."),
             ("tables", Self.mainDocumentPath, "<w:tbl", "Таблицы", "Таблицы отображаются нативными ячейками и сохраняются через исходный OOXML; вложенные таблицы и часть расширенных свойств пока показываются упрощённо.")
         ]
 
