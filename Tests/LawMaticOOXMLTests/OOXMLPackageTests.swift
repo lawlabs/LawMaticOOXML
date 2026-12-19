@@ -437,6 +437,61 @@ struct OOXMLPackageTests {
         #expect(updated.compatibilityReport(editorText: "Alpha\nBeta\n").mode == .lossless)
     }
 
+    @Test("Implicit paragraph spacing inherits the declared default style without rewriting DOCX")
+    func implicitParagraphSpacingCascade() throws {
+        let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let xml = """
+        <w:document xmlns:w="\(w)"><w:body>
+        <w:p><w:r><w:t>Implicit</w:t></w:r></w:p>
+        <w:p><w:pPr><w:spacing w:after="0"/></w:pPr><w:r><w:t>ZeroAfter</w:t></w:r></w:p>
+        <w:p><w:pPr><w:spacing w:before="0" w:line="360" w:lineRule="auto"/></w:pPr><w:r><w:t>DirectLine</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="BodyDefault"/></w:pPr><w:r><w:t>NamedDefault</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="Separate"/></w:pPr><w:r><w:t>SeparateStyle</w:t></w:r></w:p>
+        <w:sectPr/></w:body></w:document>
+        """
+        let styles = """
+        <w:styles xmlns:w="\(w)">
+          <w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:before="40" w:after="40" w:line="260" w:lineRule="exact"/></w:pPr></w:pPrDefault></w:docDefaults>
+          <w:style w:type="paragraph" w:styleId="Base"><w:pPr><w:spacing w:before="120" w:line="320" w:lineRule="exact"/></w:pPr></w:style>
+          <w:style w:type="paragraph" w:default="1" w:styleId="BodyDefault"><w:basedOn w:val="Base"/>
+            <w:pPr><w:keepNext/><w:spacing w:after="200"/><w:jc w:val="right"/></w:pPr></w:style>
+          <w:style w:type="paragraph" w:styleId="Separate"/>
+        </w:styles>
+        """
+        let value = "Implicit\nZeroAfter\nDirectLine\nNamedDefault\nSeparateStyle\n"
+        let base = NSMutableParagraphStyle()
+        base.alignment = .left
+        let input = NSAttributedString(string: value, attributes: [.paragraphStyle: base])
+        let package = try OOXMLPackage(data: OOXMLPackage.createArchive(parts: [
+            "word/document.xml": Data(xml.utf8), "word/styles.xml": Data(styles.utf8)
+        ]))
+        let projected = try package.editorProjection(from: input).attributedString
+        let starts = ["Implicit", "ZeroAfter", "DirectLine", "NamedDefault", "SeparateStyle"].map {
+            (value as NSString).range(of: $0).location
+        }
+        let formats = try starts.map {
+            try #require(projected.attribute(.paragraphStyle, at: $0, effectiveRange: nil) as? NSParagraphStyle)
+        }
+        #expect(formats.map(\.paragraphSpacingBefore) == [6, 6, 0, 6, 2])
+        #expect(formats.map(\.paragraphSpacing) == [10, 0, 10, 10, 2])
+        #expect(formats.map(\.minimumLineHeight) == [16, 16, 0, 16, 13])
+        #expect(formats.map(\.maximumLineHeight) == [16, 16, 0, 16, 13])
+        #expect(formats[2].lineHeightMultiple == 1.5)
+        #expect(formats[0].alignment == .left)
+        #expect(projected.attribute(.ooxmlKeepNext, at: starts[0], effectiveRange: nil) == nil)
+
+        let original = OOXMLEditorSnapshot(attributedString: projected)
+        #expect(try package.applying(original: original, edited: original) == package.originalData)
+        let edited = NSMutableAttributedString(attributedString: projected)
+        edited.replaceCharacters(in: NSRange(location: starts[0], length: 1), with: "i")
+        let updated = try OOXMLPackage(data: package.applying(
+            original: original, edited: OOXMLEditorSnapshot(attributedString: edited)
+        ))
+        #expect(updated.parts["word/styles.xml"] == package.parts["word/styles.xml"])
+        let body = try XMLDocument(data: try #require(updated.parts["word/document.xml"]))
+        #expect(try body.nodes(forXPath: "//*[local-name()='body']/*[local-name()='p'][1]/*[local-name()='pPr']").count == 0)
+    }
+
     @Test("Widow control follows the default paragraph style only without an explicit pStyle")
     func widowControlDefaultParagraphStyleCascade() throws {
         let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"

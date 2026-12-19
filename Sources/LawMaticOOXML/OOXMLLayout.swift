@@ -424,8 +424,8 @@ enum OOXMLParagraphFormatting {
         guard paragraphElements.count == expectedParagraphs.count else { return }
 
         let styleModel = try readStyles(parts["word/styles.xml"])
-        let implicitWidowControl = styleModel.defaultParagraphStyleID.flatMap {
-            resolvedStyle($0, styles: styleModel.styles, visited: []).widowControl
+        let implicitStyle = styleModel.defaultParagraphStyleID.map {
+            resolvedStyle($0, styles: styleModel.styles, visited: [])
         }
         let defaultTabInterval = try readDefaultTabInterval(parts["word/settings.xml"])
         let ranges = paragraphRanges(in: attributedString.string)
@@ -439,10 +439,18 @@ enum OOXMLParagraphFormatting {
             var values = styleModel.defaults
             if let styleID {
                 values.overlay(resolvedStyle(styleID, styles: styleModel.styles, visited: []))
-            } else if let implicitWidowControl {
-                // Inherit only the widow setting from the implicit paragraph
-                // style here. Other projection behaviour is unchanged.
-                values.widowControl = implicitWidowControl
+            } else if let implicitStyle {
+                // Resolve only the spacing and existing widow-control behavior
+                // for an implicitly selected paragraph style. Other layout
+                // properties keep their previous projection. Direct pPr is
+                // applied afterwards, including explicit zero values.
+                values.overlay(Values(
+                    spacingBeforePoints: implicitStyle.spacingBeforePoints,
+                    spacingAfterPoints: implicitStyle.spacingAfterPoints,
+                    lineValue: implicitStyle.lineValue,
+                    lineRule: implicitStyle.lineRule,
+                    widowControl: implicitStyle.widowControl
+                ))
             }
             values.overlay(readParagraphValues(directProperties))
 
