@@ -536,8 +536,16 @@ struct OOXMLDocumentXML {
 
             if let editedStyle = edited.paragraphStyle(at: index),
                original.paragraphStyle(at: index) != editedStyle {
-                if let originalStyle = original.paragraphStyle(at: index),
-                   Self.differsOnlyByNumbering(originalStyle, editedStyle) {
+                if var originalStyle = original.paragraphStyle(at: index),
+                   originalStyle.alignment != editedStyle.alignment {
+                    originalStyle.alignment = editedStyle.alignment
+                    if originalStyle == editedStyle {
+                        try Self.applyParagraphAlignment(editedStyle.alignment, to: paragraph.element)
+                    } else {
+                        paragraph.element.apply(style: editedStyle)
+                    }
+                } else if let originalStyle = original.paragraphStyle(at: index),
+                          Self.differsOnlyByNumbering(originalStyle, editedStyle) {
                     paragraph.element.applyNumbering(
                         numID: editedStyle.numberingID,
                         level: editedStyle.numberingLevel
@@ -954,6 +962,68 @@ struct OOXMLDocumentXML {
     private static func isAuthoredPageBreak(_ element: XMLElement) -> Bool {
         guard element.localElementName == "br", let namespace = wordNamespace(of: element) else { return false }
         return element.attribute(forLocalName: "type", uri: namespace)?.stringValue == "page"
+    }
+
+    /// Do not materialize projected defaults or override inherited spacing,
+    /// indentation, numbering, or tabs for a pure alignment change.
+    private static func applyParagraphAlignment(
+        _ alignment: OOXMLEditorParagraphStyle.Alignment, to paragraph: XMLElement
+    ) throws {
+        let refusal = OOXMLPackageError.unsafeStructuralParagraphEdit
+        guard let namespace = wordNamespace(of: paragraph) else { throw refusal }
+        func qualified(_ name: String, like element: XMLElement) -> String {
+            guard let prefix = element.prefix, !prefix.isEmpty else { return name }
+            return "\(prefix):\(name)"
+        }
+
+        let direct = paragraph.elements(forLocalName: "pPr", uri: namespace)
+        guard direct.count <= 1 else { throw refusal }
+        let properties: XMLElement
+        if let existing = direct.first {
+            properties = existing
+        } else {
+            properties = XMLElement(name: qualified("pPr", like: paragraph), uri: namespace)
+            paragraph.insertChild(properties, at: 0)
+        }
+
+        let entries = properties.elements(forLocalName: "jc", uri: namespace)
+        guard entries.count <= 1 else { throw refusal }
+        let jc: XMLElement
+        let needsInsertion = entries.isEmpty
+        if let existing = entries.first {
+            jc = existing
+        } else {
+            jc = XMLElement(name: qualified("jc", like: properties), uri: namespace)
+        }
+        if let attribute = jc.attribute(forLocalName: "val", uri: namespace) {
+            attribute.stringValue = alignment.rawValue
+        } else {
+            let prefix: String
+            if let originalPrefix = jc.prefix, !originalPrefix.isEmpty {
+                prefix = originalPrefix
+            } else {
+                // Default XML namespaces never apply to attributes.
+                prefix = "lmWord"
+                guard let declaration = XMLNode.namespace(withName: prefix, stringValue: namespace)
+                        as? XMLNode else { throw refusal }
+                jc.addNamespace(declaration)
+            }
+            guard let attribute = XMLNode.attribute(withName: "\(prefix):val", uri: namespace,
+                                                    stringValue: alignment.rawValue) as? XMLNode
+            else { throw refusal }
+            jc.addAttribute(attribute)
+        }
+        guard needsInsertion else { return }
+        let order = OOXMLParagraphPropertyOrder.names
+        let rank = order.firstIndex(of: "jc")!
+        if let next = (properties.children ?? []).compactMap({ $0 as? XMLElement }).first(where: {
+            namespaceURI(of: $0, in: $0) == namespace &&
+                (order.firstIndex(of: $0.localElementName ?? "") ?? 0) > rank
+        }) {
+            properties.insertChild(jc, at: next.index)
+        } else {
+            properties.addChild(jc)
+        }
     }
 
     private static func differsOnlyByNumbering(

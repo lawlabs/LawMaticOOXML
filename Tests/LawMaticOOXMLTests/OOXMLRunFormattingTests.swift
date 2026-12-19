@@ -318,6 +318,54 @@ struct OOXMLRunFormattingTests {
         #expect(try OOXMLDocumentXML(data: xml).paragraphTexts.first?.utf16.elementsEqual("\u{000C}e\u{301}😀".utf16) == true)
     }
 
+    @Test("An alignment-only edit does not write implicit spacing, indentation, or tabs")
+    func pureAlignmentCreatesOnlyJc() throws {
+        let source = try package(body: "<w:p><w:r><w:t>Picture paragraph</w:t></w:r></w:p>")
+        let initial = NSAttributedString(string: "Picture paragraph\n", attributes: [.font: regular, .paragraphStyle: NSParagraphStyle.default])
+        for (alignment, xml) in [(NSTextAlignment.center, "center"), (.right, "right"), (.justified, "both")] {
+            let edited = NSMutableAttributedString(attributedString: initial)
+            let style = NSParagraphStyle.default.mutableCopy() as! NSMutableParagraphStyle
+            style.alignment = alignment
+            edited.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: edited.length))
+            let result = try save(source, original: initial, edited: edited)
+            let p = try #require(try nodes(in: result, xpath: "//*[local-name()='pPr']").first)
+            #expect(p.children?.compactMap(\.localName) == ["jc"])
+            let jc = try #require(p.elements(forLocalName: "jc", uri: wmlURI).first)
+            #expect(jc.attribute(forLocalName: "val", uri: wmlURI)?.stringValue == xml)
+            #expect(result.parts.filter { $0.key != OOXMLPackage.mainDocumentPath }
+                == source.parts.filter { $0.key != OOXMLPackage.mainDocumentPath })
+        }
+    }
+
+    @Test("Existing and inherited paragraph XML survives alignment, including a nonstandard namespace prefix")
+    func pureAlignmentPreservesParagraphProperties() throws {
+        let before = """
+        <x:pPr><x:pStyle x:val="Inherited"/><x:keepNext/><x:tabs><x:tab x:val="decimal" x:pos="1440"/></x:tabs><x:spacing x:beforeAutospacing="1" x:afterLines="100"/><x:ind x:start="450"/><x:rPr><x:b/></x:rPr></x:pPr>
+        """
+        for existing in [false, true] {
+            let properties = existing ? before.replacingOccurrences(of: "<x:rPr>",
+                with: "<x:jc x:val=\"left\"/><x:rPr>") : before
+            let source = try package(body: """
+            <x:p xmlns:x="\(wmlURI)">\(properties)<x:r><x:t>Alpha</x:t></x:r></x:p>
+            """)
+            let initial = NSAttributedString(string: "Alpha\n", attributes: [.font: regular, .paragraphStyle: NSParagraphStyle.default])
+            let edited = NSMutableAttributedString(attributedString: initial)
+            let style = NSParagraphStyle.default.mutableCopy() as! NSMutableParagraphStyle
+            style.alignment = .right
+            edited.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: edited.length))
+            let result = try save(source, original: initial, edited: edited)
+            let p = try #require(try nodes(in: result, xpath: "//*[local-name()='pPr']").first)
+            let jc = try #require(p.elements(forLocalName: "jc", uri: wmlURI).first)
+            #expect(jc.attribute(forLocalName: "val", uri: wmlURI)?.stringValue == "right")
+            #expect(p.children?.compactMap(\.localName) == ["pStyle", "keepNext", "tabs", "spacing", "ind", "jc", "rPr"])
+            let originalProperties = try #require(try nodes(in: source, xpath: "//*[local-name()='pPr']").first)
+            func preserved(_ element: XMLElement) -> [String] {
+                (element.children ?? []).filter { $0.localName != "jc" }.map(\.xmlString)
+            }
+            #expect(preserved(p) == preserved(originalProperties))
+        }
+    }
+
     private func save(
         _ source: OOXMLPackage, original: NSAttributedString, edited: NSAttributedString
     ) throws -> OOXMLPackage {
