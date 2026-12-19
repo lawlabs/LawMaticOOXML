@@ -55,7 +55,7 @@ extension OOXMLPackage {
     }
 }
 
-private struct InlineReviewRevisions {
+struct InlineReviewRevisions {
     static let words: Set<String> = [
         "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
         "http://purl.oclc.org/ooxml/wordprocessingml/main"
@@ -66,11 +66,11 @@ private struct InlineReviewRevisions {
         "http://purl.oclc.org/ooxml/officeDocument/relationships/settings"
     ]
     private static let relationNS = "http://schemas.openxmlformats.org/package/2006/relationships"
-    private static let rangeFamilies: Set<String> = [
+    static let rangeFamilies: Set<String> = [
         "bookmark", "commentRange", "perm", "moveFromRange", "moveToRange",
         "customXmlInsRange", "customXmlDelRange", "customXmlMoveFromRange", "customXmlMoveToRange"
     ]
-    private static let allRevisionIDs: Set<String> = [
+    static let allRevisionIDs: Set<String> = [
         "ins", "del", "moveFrom", "moveTo", "pPrChange", "rPrChange",
         "tblPrChange", "tblGridChange", "trPrChange", "tcPrChange", "sectPrChange",
         "cellIns", "cellDel", "cellMerge", "numberingChange"
@@ -204,7 +204,7 @@ private struct InlineReviewRevisions {
         return result
     }
 
-    private static func simpleParagraph(_ p: XMLElement, word: String) -> Bool {
+    static func simpleParagraph(_ p: XMLElement, word: String) -> Bool {
         let children = elements(p)
         guard children.count <= 384, children.allSatisfy({ $0.uri == word }),
               children.filter({ $0.localName == "pPr" }).count <= 1 else { return false }
@@ -277,6 +277,22 @@ private struct InlineReviewRevisions {
                     .lowercased().contains("openxmlformats-package.digital-signature") ?? false
             }) else { return false }
         }
+        for root in try settingsRoots(parts, word: word) {
+            guard !elements(root).contains(where: { $0.uri == word && $0.localName == "writeProtection" })
+            else { return false }
+            let protection = elements(root).filter { $0.uri == word && $0.localName == "documentProtection" }
+            guard protection.count <= 1 else { throw bad }
+            if let protection = protection.first {
+                // Refuse unknown OnOff values. An absent enforcement
+                // attribute defaults to false per the OOXML protection spec.
+                guard [nil, "0", "false", "off"].contains(attribute(protection, "enforcement", word: word))
+                else { return false }
+            }
+        }
+        return true
+    }
+
+    static func settingsRoots(_ parts: [String: Data], word: String) throws -> [XMLElement] {
         var candidates = Set(["word/settings.xml"])
         if let relationBytes = parts["word/_rels/document.xml.rels"] {
             let relationships = try parse(relationBytes)
@@ -294,22 +310,12 @@ private struct InlineReviewRevisions {
                 candidates.insert(path)
             }
         }
-        for path in candidates {
-            guard let data = parts[path] else { continue }
+        return try candidates.sorted().compactMap { path in
+            guard let data = parts[path] else { return nil }
             let settings = try parse(data)
             guard let root = settings.rootElement(), root.localName == "settings", root.uri == word else { throw bad }
-            guard !elements(root).contains(where: { $0.uri == word && $0.localName == "writeProtection" })
-            else { return false }
-            let protection = elements(root).filter { $0.uri == word && $0.localName == "documentProtection" }
-            guard protection.count <= 1 else { throw bad }
-            if let protection = protection.first {
-                // Refuse unknown OnOff values. An absent enforcement
-                // attribute defaults to false per the OOXML protection spec.
-                guard [nil, "0", "false", "off"].contains(attribute(protection, "enforcement", word: word))
-                else { return false }
-            }
+            return root
         }
-        return true
     }
 
     private static func normalSettingsPath(_ path: String) -> String? {
@@ -332,7 +338,7 @@ private struct InlineReviewRevisions {
     /// The post-round-trip witness checks complete logical XML content, not
     /// just the target text. In particular it checks unchanged review data,
     /// other paragraph text, namespaced extension attributes and properties.
-    private static func witness(_ document: XMLDocument, word: String) throws -> [String] {
+    static func witness(_ document: XMLDocument, word: String) throws -> [String] {
         var result: [String] = []
         var visits = 0
         func walk(_ node: XMLNode, depth: Int) throws {
@@ -376,15 +382,15 @@ private struct InlineReviewRevisions {
         return xml
     }
 
-    private static func elements(_ node: XMLElement) -> [XMLElement] {
+    static func elements(_ node: XMLElement) -> [XMLElement] {
         node.children?.compactMap { $0 as? XMLElement } ?? []
     }
 
-    private static func attribute(_ node: XMLElement, _ name: String, word: String) -> String? {
+    static func attribute(_ node: XMLElement, _ name: String, word: String) -> String? {
         node.attribute(forLocalName: name, uri: word)?.stringValue
     }
 
-    private static func identifier(_ node: XMLElement, word: String) -> Int64? {
+    static func identifier(_ node: XMLElement, word: String) -> Int64? {
         guard let value = attribute(node, "id", word: word), value.utf8.count <= 32 else { return nil }
         return Int64(value)
     }
