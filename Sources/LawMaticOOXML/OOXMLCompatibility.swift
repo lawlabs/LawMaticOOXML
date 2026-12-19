@@ -62,6 +62,7 @@ public enum OOXMLPackageError: LocalizedError, Equatable {
     case missingMainDocument
     case invalidPackage
     case unsafeTextMapping
+    case unsafeCommentAnchorEdit
     case unsupportedParagraphStructureChange
     case unsafeStructuralParagraphEdit
     case unsafeRunFormatting
@@ -76,6 +77,8 @@ public enum OOXMLPackageError: LocalizedError, Equatable {
             return "Файл не является корректным пакетом DOCX."
         case .unsafeTextMapping:
             return "Изменённый текст нельзя безопасно сопоставить с исходным OOXML. Сохраните документ под новым именем или отмените изменение."
+        case .unsafeCommentAnchorEdit:
+            return "Не удалось сохранить привязку примечания. Отмените правку в отмеченном фрагменте перед сохранением. Исходный DOCX не изменён."
         case .unsupportedParagraphStructureChange:
             return "Абзац нельзя вставить в этом месте без изменения структуры таблицы или другого контейнера DOCX."
         case .unsafeStructuralParagraphEdit:
@@ -95,6 +98,8 @@ public enum OOXMLPackageError: LocalizedError, Equatable {
         switch self {
         case .unsafeTextMapping:
             return "Отмените последнее изменение или откройте документ в режиме совместимости."
+        case .unsafeCommentAnchorEdit:
+            return "Отмените правку в отмеченном фрагменте или измените текст вне него."
         case .unsupportedParagraphStructureChange, .unsafeStructuralParagraphEdit:
             return "Отмените добавление или удаление абзаца. Обычное редактирование текста остаётся доступным."
         case .unsafeRunFormatting:

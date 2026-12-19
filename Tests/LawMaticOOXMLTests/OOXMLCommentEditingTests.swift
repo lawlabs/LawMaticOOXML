@@ -172,6 +172,55 @@ struct OOXMLCommentEditingTests {
         }
     }
 
+    @Test("An excerpt never substitutes for the full source of a classic comment")
+    func refusesIncompleteCommentSource() throws {
+        let src = try fixture(body: "<w:p><w:r><w:t>Text</w:t></w:r></w:p>")
+        let classic = try add(src, at: 0, expected: "Text", range: NSRange(location: 1, length: 2), note: "seed")
+        let part = String(decoding: try #require(classic.parts[Self.commentPath]), as: UTF8.self)
+        #expect(part.contains(">seed<"))
+        for raw in [
+            String(repeating: "A", count: 2_100) + " HIDDEN TAIL",
+            String(repeating: "A", count: 1_899) + "😀", // 1,900 Characters but 1,901 UTF-16 units
+            "Ordinary&#x202E; text", // legal XML; suppressed in the catalog preview
+            "Line&#13;break", // the editor's replacement normalizes it
+            "Malformed<w:mock>hidden</w:mock> text" // not a plain text leaf
+        ] {
+            let modifiedPart = Data(part.replacingOccurrences(of: ">seed<", with: ">\(raw)<").utf8)
+            let bytes = try classic.dataByUpdatingParts(updating: [Self.commentPath: modifiedPart])
+            let imported = try OOXMLPackage(data: bytes)
+            let item = try #require(imported.reviewCatalog().items.first)
+            #expect(item.text.utf16.count <= 2_000)
+            #expect(!item.text.contains("HIDDEN TAIL"))
+            #expect(!imported.canEditReviewComment(item))
+            #expect(imported.reviewCommentAccess(item) == .deleteOnlyIncompleteText)
+            #expect(throws: OOXMLCommentEditingError.incompleteNote) {
+                try imported.editingReviewComment(item, text: "A rewritten visible excerpt")
+            }
+            #expect(imported.originalData == bytes)
+            #expect(imported.parts[Self.commentPath] == modifiedPart)
+            let explicitlyDeleted = try OOXMLPackage(data: imported.deletingReviewComment(item))
+            #expect(try explicitlyDeleted.reviewCatalog().items.isEmpty)
+        }
+    }
+
+    @Test("A complete note at the UTF-16 limit edits without disturbing its anchor or other parts")
+    func editsCompleteNoteAtLimit() throws {
+        let src = try fixture(body: "<w:p><w:r><w:t>Text</w:t></w:r></w:p>")
+        let original = String(repeating: "A", count: 1_894) + "😀\t\nB "
+        #expect(original.utf16.count == 1_900)
+        let classic = try add(src, at: 0, expected: "Text", range: NSRange(location: 1, length: 2), note: original)
+        let item = try #require(classic.reviewCatalog().items.first)
+        #expect(item.text.utf16.elementsEqual(original.utf16))
+        #expect(classic.canEditReviewComment(item))
+        #expect(classic.reviewCommentAccess(item) == .editAndDelete)
+        #expect(try classic.editingReviewComment(item, text: original) == classic.originalData)
+        let revised = try OOXMLPackage(data: classic.editingReviewComment(item, text: "Новое\n😀"))
+        let changed = try #require(revised.reviewCatalog().items.first)
+        #expect(changed.text == "Новое\n😀")
+        #expect(changed.paragraphOffset == 1 && changed.paragraphLength == 2)
+        #expect(revised.parts.filter { $0.key != Self.commentPath } == classic.parts.filter { $0.key != Self.commentPath })
+    }
+
     @Test("Standalone API refuses signed or enforced Word-protected packages")
     func refusesProtection() throws {
         let body = "<w:p><w:r><w:t>Text</w:t></w:r></w:p>"

@@ -2,7 +2,7 @@
 import Foundation
 
 public enum OOXMLCommentEditingError: LocalizedError {
-    case unsupported, unsafeSelection, stale, invalidText, notPreserved
+    case unsupported, unsafeSelection, stale, invalidText, incompleteNote, notPreserved
 
     public var errorDescription: String? {
         switch self {
@@ -10,9 +10,18 @@ public enum OOXMLCommentEditingError: LocalizedError {
         case .unsafeSelection: "Выберите обычный текст в пределах одного абзаца."
         case .stale: "Примечание или его положение изменилось. Откройте панель заново."
         case .invalidText: "Введите текст и имя автора. Длина примечания не должна превышать 1900 знаков."
+        case .incompleteNote: "Полный текст этого примечания не помещается в редактор или не может быть показан без потерь. Примечание не изменено."
         case .notPreserved: "Не удалось безопасно сохранить примечание. Документ не изменён."
         }
     }
+}
+
+/// Whether one verified comment can be edited without losing any original
+/// text. Explicit deletion still has its own verified-anchor requirements.
+public enum OOXMLReviewCommentAccess: Equatable, Sendable {
+    case readOnly
+    case editAndDelete
+    case deleteOnlyIncompleteText
 }
 
 extension OOXMLPackage {
@@ -49,6 +58,7 @@ extension OOXMLPackage {
         let value = try CommentEdit.normalizedNote(text)
         let editor = try CommentEdit(self, allowCreate: false)
         let target = try editor.existing(item, in: self)
+        try editor.requireCompleteNote(item, definition: target.definition)
         guard !item.text.utf16.elementsEqual(value.utf16) else { return originalData }
         try editor.replaceDefinitionText(target.definition, with: value)
         let candidate = try editor.finish(bodyChanged: false)
@@ -75,9 +85,19 @@ extension OOXMLPackage {
 
     /// Eligibility for the currently selected item; not intended to scan all
     /// rows of a large comments sidebar simultaneously.
+    public func reviewCommentAccess(_ item: OOXMLReviewItem) -> OOXMLReviewCommentAccess {
+        guard item.kind == .comment, let editor = try? CommentEdit(self, allowCreate: false),
+              let target = try? editor.existing(item, in: self) else { return .readOnly }
+        do {
+            try editor.requireCompleteNote(item, definition: target.definition)
+            return .editAndDelete
+        } catch OOXMLCommentEditingError.incompleteNote {
+            return .deleteOnlyIncompleteText
+        } catch { return .readOnly }
+    }
+
     public func canEditReviewComment(_ item: OOXMLReviewItem) -> Bool {
-        guard item.kind == .comment, let editor = try? CommentEdit(self, allowCreate: false) else { return false }
-        return (try? editor.existing(item, in: self)) != nil
+        reviewCommentAccess(item) == .editAndDelete
     }
 }
 
@@ -92,6 +112,7 @@ private struct CommentEdit {
     private static let mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"
     private static let transitionalType = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"
     private static let strictType = "http://purl.oclc.org/ooxml/officeDocument/relationships/comments"
+    private static let noteUTF16Limit = 1_900
     private static let markerNames: Set<String> = ["commentRangeStart", "commentRangeEnd", "commentReference"]
 
     struct Part {
@@ -210,7 +231,7 @@ private struct CommentEdit {
     static func normalizedNote(_ text: String) throws -> String {
         let value = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let lines = value.split(separator: "\n", omittingEmptySubsequences: false)
-        guard value.utf16.count <= 1_900, (1...24).contains(lines.count),
+        guard value.utf16.count <= noteUTF16Limit, (1...24).contains(lines.count),
               !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               validPlain(value, multiline: true) else { throw OOXMLCommentEditingError.invalidText }
         return value
@@ -427,6 +448,48 @@ private struct CommentEdit {
                     contentSeen = true
                 }
             }
+        }
+    }
+
+    /// The catalog carries a bounded, sanitized preview, not the source
+    /// value. Even a seemingly harmless edit replaces every text run, so
+    /// require the whole original note to fit and match the dialog exactly.
+    func requireCompleteNote(_ item: OOXMLReviewItem, definition: XMLElement) throws {
+        var complete = ""
+        var remaining = Self.noteUTF16Limit
+        func append(_ text: String) throws {
+            let count = text.utf16.count
+            guard count <= remaining else { throw OOXMLCommentEditingError.incompleteNote }
+            complete.append(text)
+            remaining -= count
+        }
+
+        for (index, paragraph) in Self.children(definition).enumerated() {
+            if index != 0 { try append("\n") }
+            for run in Self.children(paragraph) where run.localName == "r" {
+                for leaf in Self.children(run) {
+                    switch leaf.localName {
+                    case "t":
+                        guard (leaf.children ?? []).allSatisfy({ $0.kind == .text }),
+                              (leaf.attributes ?? []).allSatisfy({ $0.name == "xml:space" }) else {
+                            throw OOXMLCommentEditingError.incompleteNote
+                        }
+                        try append(OOXMLDocumentXML.literalWordText(in: leaf))
+                    case "tab":
+                        guard leaf.childCount == 0, (leaf.attributes ?? []).isEmpty else {
+                            throw OOXMLCommentEditingError.incompleteNote
+                        }
+                        try append("\t")
+                    default: break // validated classic annotation marker or its properties
+                    }
+                }
+            }
+        }
+
+        guard let editable = try? Self.normalizedNote(complete),
+              editable.utf16.elementsEqual(complete.utf16),
+              complete.utf16.elementsEqual(item.text.utf16) else {
+            throw OOXMLCommentEditingError.incompleteNote
         }
     }
 

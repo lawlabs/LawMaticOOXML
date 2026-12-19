@@ -237,14 +237,15 @@ struct OOXMLDocumentXML {
         }
     }
 
-    private static func contentElements(in paragraph: XMLElement) -> [XMLElement] {
+    private static func contentElements(in paragraph: XMLElement, includingCommentMarkers: Bool = false) -> [XMLElement] {
         let supported: Set<String> = ["t", "drawing", "tab", "br", "cr"]
+        let wanted = includingCommentMarkers ? supported.union(CommentPoint.markerNames) : supported
         var result: [XMLElement] = []
 
         func visit(_ element: XMLElement) {
             guard let name = element.localElementName else { return }
             if name == "pPr" { return }
-            if supported.contains(name) {
+            if wanted.contains(name) {
                 result.append(element)
                 // DrawingML can itself contain text-like elements. The drawing
                 // is one protected object in the editor, not editable body text.
@@ -261,6 +262,129 @@ struct OOXMLDocumentXML {
         return result
     }
 
+    private struct CommentPoint: Equatable {
+        static let markerNames: Set<String> = ["commentRangeStart", "commentRangeEnd", "commentReference"]
+        let kind: String
+        let id: String
+        let offset: Int
+    }
+
+    private struct CommentTextEdit {
+        let start: Int
+        let end: Int
+        let delta: Int
+        let mayBeInsertion: Bool
+
+        func intersects(_ lower: Int, _ upper: Int) -> Bool {
+            // Insertion at a comment boundary cannot be assigned to either side
+            // from snapshots alone. The ambiguity window includes both ends.
+            if mayBeInsertion { return start <= upper && lower <= end }
+            if lower == upper { return start < lower && lower < end }
+            return start < upper && lower < end
+        }
+    }
+
+    private func commentPoints() throws -> [CommentPoint] {
+        let supported = ["http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+                         "http://purl.oclc.org/ooxml/wordprocessingml/main"]
+        let names = CommentPoint.markerNames
+        let allMarkers = try document.nodes(forXPath: "//*[local-name()='body']//*"
+            + "[local-name()='commentRangeStart' or local-name()='commentRangeEnd' or local-name()='commentReference']")
+            .compactMap { $0 as? XMLElement }
+            .filter { $0.uri.map(supported.contains) == true }
+        guard !allMarkers.isEmpty else { return [] }
+        var result: [CommentPoint] = []
+        var reached: Set<ObjectIdentifier> = []
+        var base = 0
+        for paragraph in paragraphs {
+            var offset = base
+            for element in Self.contentElements(in: paragraph.element, includingCommentMarkers: true) {
+                guard element.firstAncestor(localName: "pPr") == nil,
+                      element.firstAncestor(localName: "drawing") == nil else { continue }
+                if let name = element.localElementName, names.contains(name) {
+                    guard let namespace = element.uri, supported.contains(namespace) else { continue }
+                    guard reached.insert(ObjectIdentifier(element)).inserted,
+                          let id = element.attribute(forLocalName: "id", uri: namespace)?.stringValue, !id.isEmpty
+                    else { throw OOXMLPackageError.unsafeCommentAnchorEdit }
+                    result.append(.init(kind: name, id: id, offset: offset))
+                } else if element.localElementName == "drawing" {
+                    offset += OOXMLImageCatalog.objectCharacter.utf16.count
+                } else if let value = Self.editorCharacter(for: element) {
+                    offset += String(value).utf16.count
+                } else {
+                    offset += element.wordTextPreservingLiteralSpaces.utf16.count
+                }
+            }
+            guard offset == base + paragraph.text.utf16.count else {
+                throw OOXMLPackageError.unsafeCommentAnchorEdit
+            }
+            base = offset + 1
+        }
+        guard reached == Set(allMarkers.map(ObjectIdentifier.init)) else {
+            throw OOXMLPackageError.unsafeCommentAnchorEdit
+        }
+        return result
+    }
+
+    private static func commentTextEdit(old: String, new: String, base: Int) -> CommentTextEdit? {
+        guard !sameUTF16(old, new) else { return nil }
+        // Every smallest single edit is considered, not just the first
+        // longest-prefix match. A deleted repeated character could belong
+        // to either side of the marker, even with identical final snapshots.
+        let oldCode = old.utf16, newCode = new.utf16
+        let prefix = zip(oldCode, newCode).prefix { $0.0 == $0.1 }.count
+        let suffix = zip(oldCode.reversed(), newCode.reversed()).prefix { $0.0 == $0.1 }.count
+        let shortest = min(oldCode.count, newCode.count)
+        let kept = min(shortest, prefix + suffix)
+        return .init(start: base + kept - suffix, end: base + oldCode.count - kept + prefix,
+                     delta: newCode.count - oldCode.count, mayBeInsertion: kept == oldCode.count)
+    }
+
+    private func expectedCommentPoints(original: [String], edited: [String]) throws -> [CommentPoint] {
+        let points = try commentPoints()
+        guard !points.isEmpty else { return [] }
+        let edits: [CommentTextEdit]
+        if original.count == edited.count {
+            var base = 0
+            edits = zip(original, edited).compactMap { old, new in
+                defer { base += old.utf16.count + 1 }
+                return Self.commentTextEdit(old: old, new: new, base: base)
+            }
+        } else {
+            edits = [Self.commentTextEdit(old: original.joined(separator: "\n"),
+                                          new: edited.joined(separator: "\n"), base: 0)].compactMap { $0 }
+        }
+        guard !edits.isEmpty else { return points }
+        // Points from the same comment can span multiple paragraphs; protect
+        // the whole interval and do not infer missing/duplicate endpoints.
+        for group in Dictionary(grouping: points, by: \.id).values {
+            let refs = group.filter { $0.kind == "commentReference" }
+            let starts = group.filter { $0.kind == "commentRangeStart" }
+            let ends = group.filter { $0.kind == "commentRangeEnd" }
+            guard refs.count == 1, starts.count == ends.count, starts.count <= 1,
+                  (starts.first?.offset ?? 0) <= (ends.first?.offset ?? 0) else {
+                throw OOXMLPackageError.unsafeCommentAnchorEdit
+            }
+            let reference = refs[0].offset
+            guard !edits.contains(where: { edit in
+                edit.intersects(reference, reference)
+                    || (starts.first.map { edit.intersects($0.offset, ends[0].offset) } ?? false)
+            }) else { throw OOXMLPackageError.unsafeCommentAnchorEdit }
+        }
+        return points.map { point in
+            let shift = edits.lazy.filter { $0.end <= point.offset }.reduce(0) { $0 + $1.delta }
+            return CommentPoint(kind: point.kind, id: point.id, offset: point.offset + shift)
+        }
+    }
+
+    private static func validateCommentPoints(_ points: [CommentPoint], paragraphs: [String], in data: Data) throws {
+        guard !points.isEmpty else { return }
+        let reopened = try Self(data: data)
+        guard try reopened.commentPoints() == points,
+              reopened.paragraphTexts.elementsEqual(paragraphs, by: Self.sameUTF16)
+        else { throw OOXMLPackageError.unsafeCommentAnchorEdit }
+    }
+
     func applying(original: OOXMLEditorSnapshot, edited: OOXMLEditorSnapshot) throws -> Data {
         let originalParagraphs = Self.editorParagraphTexts(original.text)
         let editedParagraphs = Self.editorParagraphTexts(edited.text)
@@ -269,6 +393,8 @@ struct OOXMLDocumentXML {
               zip(originalParagraphs, paragraphTexts).allSatisfy({ Self.sameUTF16($0.0, $0.1) }) else {
             throw OOXMLPackageError.unsafeTextMapping
         }
+
+        let expectedComments = try expectedCommentPoints(original: originalParagraphs, edited: editedParagraphs)
 
         if originalParagraphs.count != editedParagraphs.count {
             let protectedBefore = try PenaltyML.controls(in: document).filter {
@@ -292,6 +418,7 @@ struct OOXMLDocumentXML {
                     throw OOXMLPenaltyCalculationError.unsupportedCalculation
                 }
             }
+            try Self.validateCommentPoints(expectedComments, paragraphs: editedParagraphs, in: rebuilt)
             return rebuilt
         }
 
@@ -435,6 +562,7 @@ struct OOXMLDocumentXML {
                   try Self(data: data).paragraphTexts.elementsEqual(editedParagraphs, by: Self.sameUTF16)
             else { throw OOXMLPenaltyCalculationError.unsupportedCalculation }
         }
+        try Self.validateCommentPoints(expectedComments, paragraphs: editedParagraphs, in: data)
         return data
     }
 
