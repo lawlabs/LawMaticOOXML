@@ -360,6 +360,17 @@ public struct OOXMLPackage: @unchecked Sendable {
         _ = try document.applying(original: original, edited: edited)
     }
 
+    /// A lossless, narrow text transaction for callers with an explicit
+    /// UTF-16 target. Preserves Word run properties and unrelated OPC parts.
+    public func replacingPlainText(in range: NSRange, with replacement: String, editorText: String) throws -> Data {
+        guard let main = parts[Self.mainDocumentPath], main.count <= 8 * 1024 * 1024 else {
+            throw OOXMLPackageError.unsafeTextMapping
+        }
+        let document = try OOXMLDocumentXML(data: main, preparingForEdit: true)
+        let changed = try document.replacingPlainText(range: range, with: replacement, editorText: editorText)
+        return try dataByUpdatingParts(updating: [Self.mainDocumentPath: changed])
+    }
+
     private func detectedFeatures() -> [OOXMLCompatibilityIssue] {
         let rules: [(id: String, path: String?, needle: String, title: String, detail: String)] = [
             ("headers", nil, "word/header", "Колонтитулы", "Колонтитулы отображаются отдельным слоем и сохраняются без изменений; редактирование пока отключено."),

@@ -338,6 +338,102 @@ struct OOXMLDocumentXML {
         lhs.utf16.elementsEqual(rhs.utf16)
     }
 
+    /// Edit one literal text leaf without translating the layout engine's
+    /// font-fallback projection back into Word run formatting.
+    func replacingPlainText(range: NSRange, with replacement: String, editorText: String) throws -> Data {
+        let refusal = OOXMLPackageError.unsafeTextMapping
+        guard document.dtd == nil, !replacement.isEmpty, replacement.utf16.count <= 100_000,
+              replacement.unicodeScalars.allSatisfy({
+                  $0.value >= 32 && ![0x2028, 0x2029, 0xFFFC, 0xFFFE, 0xFFFF].contains($0.value)
+              }),
+              range.location >= 0, range.location != NSNotFound, range.length >= 0,
+              range.location <= editorText.utf16.count,
+              range.length <= editorText.utf16.count - range.location,
+              Range(range, in: editorText) != nil else { throw refusal }
+        func atBoundary(_ offset: Int, of value: NSString) -> Bool {
+            offset == value.length || value.rangeOfComposedCharacterSequence(at: offset).location == offset
+        }
+        let editorUTF16 = editorText as NSString
+        guard atBoundary(range.location, of: editorUTF16),
+              atBoundary(NSMaxRange(range), of: editorUTF16) else { throw refusal }
+        let editorParagraphs = Self.editorParagraphTexts(editorText)
+        let baseline = paragraphTexts
+        func same(_ lhs: [String], _ rhs: [String]) -> Bool {
+            lhs.count == rhs.count && zip(lhs, rhs).allSatisfy { Self.sameUTF16($0.0, $0.1) }
+        }
+        guard same(baseline, editorParagraphs) else { throw refusal }
+
+        var offset = 0
+        guard let index = baseline.firstIndex(where: { value in
+            if range.location <= offset + value.utf16.count { return true }
+            offset += value.utf16.count + 1
+            return false
+        }) else { throw refusal }
+        let paragraph = paragraphs[index]
+        let relative = range.location - offset
+        let text = baseline[index] as NSString
+        let word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        guard range.length <= text.length - relative,
+              paragraph.isStructurallySimple,
+              paragraph.element.uri == word,
+              let root = document.rootElement(), root.uri == word,
+              let body = root.elements(forLocalName: "body", uri: word).first,
+              paragraph.element.parent === body,
+              paragraph.element.elements(forLocalName: "pPr", uri: word).allSatisfy({
+                  $0.elements(forLocalName: "sectPr", uri: word).isEmpty
+                  && $0.elements(forLocalName: "numPr", uri: word).isEmpty
+              })
+        else { throw OOXMLPackageError.unsafeStructuralParagraphEdit }
+
+        var fieldDepth = 0
+        for node in try document.nodes(forXPath: "//*[local-name()='body']//*[local-name()='p' or local-name()='fldChar']") {
+            if node === paragraph.element { break }
+            guard let element = node as? XMLElement, element.uri == word, element.localElementName == "fldChar" else {
+                continue
+            }
+            switch element.attribute(forLocalName: "fldCharType", uri: word)?.stringValue {
+            case "begin": fieldDepth += 1
+            case "end":
+                guard fieldDepth > 0 else { throw OOXMLPackageError.unsafeStructuralParagraphEdit }
+                fieldDepth -= 1
+            default: break
+            }
+        }
+        guard fieldDepth == 0 else { throw OOXMLPackageError.unsafeStructuralParagraphEdit }
+
+        let possible = paragraph.slots.filter {
+            $0.logicalOffsetUTF16 <= relative
+                 && relative + range.length <= $0.logicalOffsetUTF16 + $0.originalText.utf16.count
+        }
+        // At a run seam there is no unique original style. For a caret,
+        // refuse the seam rather than choose a run arbitrarily.
+        guard possible.count == 1, let slot = possible.first, let run = slot.run,
+              run.parent === paragraph.element, run.uri == word, slot.element.parent === run,
+              slot.element.localElementName == "t", slot.element.uri == word,
+              slot.element.children?.allSatisfy({ $0.kind == .text }) != false,
+              (run.children ?? []).allSatisfy({
+                  guard let element = $0 as? XMLElement else { return $0.kind == .text && $0.stringValue?.allSatisfy(\.isWhitespace) == true }
+                  return element.uri == word && (element.localElementName == "rPr" || element.localElementName == "t")
+              })
+        else { throw OOXMLPackageError.unsafeStructuralParagraphEdit }
+
+        let tokenRange = NSRange(location: relative - slot.logicalOffsetUTF16, length: range.length)
+        let token = slot.originalText as NSString
+        guard atBoundary(tokenRange.location, of: token),
+              atBoundary(NSMaxRange(tokenRange), of: token),
+              Range(tokenRange, in: slot.originalText) != nil else { throw refusal }
+        let copied = token.replacingCharacters(in: tokenRange, with: replacement)
+        slot.element.stringValue = copied
+        if !slot.element.xmlSpaceIsPreserved { slot.element.setXMLSpacePreserveIfNeeded(for: copied) }
+
+        let result = document.xmlData(options: [.nodePreserveAll])
+        var expected = baseline
+        expected[index] = text.replacingCharacters(in: NSRange(location: relative, length: range.length),
+                                                   with: replacement)
+        guard same(try Self(data: result).paragraphTexts, expected) else { throw refusal }
+        return result
+    }
+
     private struct FormattingPiece {
         var length: Int
         let change: OOXMLRunStyleChange

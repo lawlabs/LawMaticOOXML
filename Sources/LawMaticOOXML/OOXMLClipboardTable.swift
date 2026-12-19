@@ -153,6 +153,15 @@ public extension OOXMLPackage {
     func insertingClipboardTableFragment(_ input: OOXMLClipboardTableFragment, at location: Int,
                                          editorText: String) throws
         -> (data: Data, tableIDs: [String], paragraphTexts: [String], addedMediaPaths: [String]) {
+        try insertingClipboardTableFragment(input, replacing: NSRange(location: location, length: 0), editorText: editorText)
+    }
+
+    /// The original paragraph's surrounding runs survive either side of an
+    /// ordinary single-paragraph selection. The model never pre-deletes it.
+    func insertingClipboardTableFragment(_ input: OOXMLClipboardTableFragment, replacing range: NSRange,
+                                         editorText: String) throws
+        -> (data: Data, tableIDs: [String], paragraphTexts: [String], addedMediaPaths: [String]) {
+        let location = range.location
         let sourceFailure = OOXMLClipboardTableError.unsupportedSource
         let sourceTables = input.tables
         guard (1...OOXMLClipboardTableFragment.maximumTables).contains(sourceTables.count),
@@ -193,7 +202,9 @@ public extension OOXMLPackage {
 
         let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
         let failure = OOXMLClipboardTableError.unsupportedDestination
-        guard let main = parts[Self.mainDocumentPath], main.count <= 8 * 1024 * 1024, location >= 0, location != NSNotFound
+        guard let main = parts[Self.mainDocumentPath], main.count <= 8 * 1024 * 1024,
+              location >= 0, location != NSNotFound, range.length >= 0,
+              range.length <= OOXMLClipboardTableFragment.maximumUTF16Units
         else { throw failure }
         let baseline = try OOXMLDocumentXML(data: main).paragraphTexts
         let actual = OOXMLDocumentXML.editorParagraphTexts(editorText)
@@ -219,10 +230,14 @@ public extension OOXMLPackage {
         let anchor = paragraphs[index]
         let text = actual[index] as NSString
         let offset = cut - cursor
-        guard anchor.parent === body, anchor.uri == w,
-              offset == text.length || text.rangeOfComposedCharacterSequence(at: offset).location == offset,
+        guard anchor.parent === body, anchor.uri == w, range.length <= text.length - offset,
+              location == cut || range.length == 0,
               Self.compoundPasteTargetIsOutsideComplexField(anchor, in: body)
         else { throw failure }
+        let endOffset = offset + range.length
+        guard [offset, endOffset].allSatisfy({
+            $0 == text.length || text.rangeOfComposedCharacterSequence(at: $0).location == $0
+        }) else { throw failure }
 
         var insertedNodes: [XMLElement] = []
         var insertedTables: [XMLElement] = []
@@ -246,19 +261,31 @@ public extension OOXMLPackage {
             }
         }
         try OOXMLDocumentXML.materializeLiteralSpaceNodes(in: xml)
-        let parts = try SectionBreakXML.split(anchor, at: offset, literal: text, word: w)
+        let parts: (left: XMLElement, right: XMLElement)
+        if range.length == 0 {
+            parts = try SectionBreakXML.split(anchor, at: offset, literal: text, word: w)
+        } else {
+            let atEnd = try SectionBreakXML.split(anchor, at: endOffset, literal: text, word: w)
+            let atStart = try SectionBreakXML.split(atEnd.left, at: offset, literal: text.substring(to: endOffset) as NSString, word: w)
+            if offset == 0, endOffset < text.length {
+                // In this case only the right original passage survives.
+                atEnd.right.attributes = anchor.attributes?.compactMap { $0.copy() as? XMLNode }
+            }
+            atStart.right.detach()
+            parts = (atStart.left, atEnd.right)
+        }
         let insertAt = parts.right.index
         for (index, entry) in insertedNodes.enumerated() { body.insertChild(entry, at: insertAt + index) }
         var projectedText = [String]()
         if offset == 0 { parts.left.detach() }
         else { projectedText.append(text.substring(to: offset)) }
         projectedText += insertedText
-        let suffixIsReal = offset < text.length || text.length == 0
+        let suffixIsReal = endOffset < text.length || text.length == 0
         let following = (body.children ?? []).dropFirst(parts.right.index + 1).compactMap { $0 as? XMLElement }
         let terminalTable = insertedNodes.last?.localName == "tbl" &&
             !following.contains(where: { $0.localName != "sectPr" || $0.uri != w })
         if suffixIsReal || terminalTable {
-            projectedText.append(text.substring(from: offset))
+            projectedText.append(text.substring(from: endOffset))
         } else {
             parts.right.detach()
         }

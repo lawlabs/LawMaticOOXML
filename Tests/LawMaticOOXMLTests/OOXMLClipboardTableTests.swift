@@ -59,6 +59,39 @@ struct OOXMLClipboardTableTests {
         #expect(try xml.nodes(forXPath: "//*[local-name()='body']/*[local-name()='p']//*[local-name()='i']").count == 2)
     }
 
+    @Test("A table replaces only an exact selected text range in one ordinary paragraph")
+    func selectionReplacement() throws {
+        let old = try fixture("""
+            <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>ЛЕВО👩🏽‍💻</w:t></w:r>
+              <w:r><w:rPr><w:i/></w:rPr><w:t>ПРАВО</w:t></w:r></w:p>
+            <w:p><w:r><w:t>NEXT</w:t></w:r></w:p>
+            """)
+        let editorText = "ЛЕВО👩🏽‍💻ПРАВО\nNEXT\n"
+        let fragment = OOXMLClipboardTableFragment(blocks: [.table(rectangle())])
+        let target = (editorText as NSString).range(of: "👩🏽‍💻")
+        let result = try old.insertingClipboardTableFragment(fragment, replacing: target, editorText: editorText)
+        #expect(result.paragraphTexts == ["ЛЕВО", "Header ", "Этап", "Сумма", "Заявка", "",
+                                           "1 250,00", "ПРАВО", "NEXT"])
+        let updated = try OOXMLPackage(data: result.data)
+        #expect(updated.parts.keys.filter { updated.parts[$0] != old.parts[$0] } == ["word/document.xml"])
+        let xml = try XMLDocument(data: #require(updated.parts["word/document.xml"]))
+        let outerP = "//*[local-name()='body']/*[local-name()='p']"
+        #expect(try xml.nodes(forXPath: outerP+"[1]//*[local-name()='b']").count == 1)
+        #expect(try xml.nodes(forXPath: outerP+"[2]//*[local-name()='i']").count == 1)
+        let atStart = try old.insertingClipboardTableFragment(fragment,
+            replacing: .init(location: 0, length: 4), editorText: editorText)
+        #expect(atStart.paragraphTexts.suffix(2) == ["👩🏽‍💻ПРАВО", "NEXT"])
+        let whole = try old.insertingClipboardTableFragment(fragment, replacing:
+            .init(location: 0, length: "ЛЕВО👩🏽‍💻ПРАВО".utf16.count), editorText: editorText)
+        #expect(whole.paragraphTexts.count == 7 && whole.paragraphTexts.last == "NEXT")
+        for invalid in [NSRange(location: target.location + 1, length: 1),
+                        (editorText as NSString).range(of: "ПРАВО\nNEXT")] {
+            #expect(throws: OOXMLClipboardTableError.unsupportedDestination) {
+                try old.insertingClipboardTableFragment(fragment, replacing: invalid, editorText: editorText)
+            }
+        }
+    }
+
     @Test("Boundaries avoid gratuitous blanks and preserve an editable paragraph after a terminal table")
     func boundaries() throws {
         let old = try fixture("<w:p><w:r><w:t>FIRST</w:t></w:r></w:p><w:p><w:r><w:t>LAST</w:t></w:r></w:p>")
