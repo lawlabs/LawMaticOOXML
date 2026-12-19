@@ -108,10 +108,19 @@ public struct OOXMLPackage: @unchecked Sendable {
         OOXMLSectionProjection.applySectionAttributes(documentLayout, to: mutable)
         // Some OS versions import inline drawings while others discard them. We
         // normalize both paths and install our own stable attachments.
-        let existingObjectRanges = (0..<mutable.length).compactMap { location -> NSRange? in
-            (mutable.string as NSString).character(at: location) == 0xFFFC
-                ? NSRange(location: location, length: 1)
-                : nil
+        // Bridge the complete UTF-16 projection once, not once per code unit.
+        // Object markers are literal single UTF-16 units. Search only the
+        // remaining suffix and then remove the ranges from right to left.
+        let projectedText = mutable.string as NSString
+        var existingObjectRanges: [NSRange] = []
+        var cursorBeforeAttachments = 0
+        while cursorBeforeAttachments < projectedText.length {
+            let remaining = NSRange(location: cursorBeforeAttachments,
+                                    length: projectedText.length - cursorBeforeAttachments)
+            let marker = projectedText.range(of: "\u{FFFC}", options: .literal, range: remaining)
+            guard marker.location != NSNotFound else { break }
+            existingObjectRanges.append(marker)
+            cursorBeforeAttachments = NSMaxRange(marker)
         }
         for range in existingObjectRanges.reversed() {
             mutable.deleteCharacters(in: range)
