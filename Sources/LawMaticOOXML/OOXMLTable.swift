@@ -153,6 +153,9 @@ public struct OOXMLTableDescriptor: Equatable, Sendable, Identifiable {
     public let cells: [OOXMLTableCell]
     public let widthPoints: Double
     public let layoutMode: OOXMLTableLayoutMode
+    /// The authored mode is still AutoFit. The native projection uses the
+    /// consistent grid Word stored, not a new layout or a change to the DOCX.
+    var usesRecordedAutoFitGrid = false
     public let alignment: OOXMLTableAlignment
     public let indentPoints: Double
     public let availableWidthPoints: Double
@@ -232,9 +235,12 @@ extension OOXMLPackage {
             let namespace = table.uri
             let containsNestedTables = try table.nodes(forXPath: "descendant::*[local-name()='tbl']")
                 .contains { $0.uri == namespace }
-            let grid = table.lmTableChild("tblGrid")?.children?.compactMap { $0 as? XMLElement }
-                .filter { $0.lmTableLocalName == "gridCol" }
-                .compactMap { $0.lmTableTwips("w") } ?? []
+            let gridNodes = table.lmTableChild("tblGrid")?.lmTableElements ?? []
+            let gridWidths = gridNodes.filter { $0.lmTableLocalName == "gridCol" }
+                .map { $0.lmTablePositiveTwips("w") }
+            // Dropping one malformed column would shift every subsequent
+            // cell into the wrong recorded slot. Fall back for the whole grid.
+            let grid = gridWidths.allSatisfy { $0 != nil } ? gridWidths.compactMap { $0 } : []
             let rows = table.children?.compactMap { $0 as? XMLElement }
                 .filter { $0.lmTableLocalName == "tr" } ?? []
             let tableProperties = table.lmTableChild("tblPr")
@@ -248,14 +254,19 @@ extension OOXMLPackage {
                 tableProperties?.lmTableChild("tblCellMar"),
                 inherited: styled.margins
             )
-            let tableWidth = Self.readTableWidth(
-                tableProperties?.lmTableChild("tblW") ?? styled.width,
-                availableWidth: availableWidth,
-                fallback: grid.reduce(0, +)
-            )
+            let preferredWidth = tableProperties?.lmTableChild("tblW") ?? styled.width
+            let gridWidth = grid.reduce(0, +)
+            let preferredWidthPoints = Self.readTableWidth(
+                preferredWidth, availableWidth: availableWidth, fallback: gridWidth)
             let layoutValue = tableProperties?.lmTableChild("tblLayout")?.lmTableAttribute("type")
                 ?? styled.layout
             let layoutMode: OOXMLTableLayoutMode = layoutValue == "fixed" ? .fixed : .automatic
+            let usesRecordedAutoFitGrid = (layoutValue == nil || layoutValue == "autofit")
+                && !containsNestedTables && !styled.hasUnsupportedAutoFitGeometry
+                && Self.canUseRecordedAutoFitGrid(table: table, properties: tableProperties,
+                    rows: rows, gridNodes: gridNodes, grid: grid, preferredWidth: preferredWidth,
+                    availableWidth: availableWidth)
+            let tableWidth = usesRecordedAutoFitGrid ? gridWidth : preferredWidthPoints
             let alignmentValue = tableProperties?.lmTableChild("jc")?.lmTableAttribute("val")
                 ?? styled.alignment
             let alignment: OOXMLTableAlignment
@@ -327,8 +338,19 @@ extension OOXMLPackage {
                     let mergeValue = merge?.lmTableAttribute("val")
                     let paragraphs = (try? cellElement.nodes(forXPath: ".//*[local-name()='p']"))?
                         .compactMap { ($0 as? XMLElement).flatMap { paragraphIndices[ObjectIdentifier($0)] } } ?? []
-                    let width = properties?.lmTableChild("tcW")?.lmTableTwips("w")
-                        ?? grid.dropFirst(column).prefix(span).reduce(0, +)
+                    let preference = properties?.lmTableChild("tcW")
+                    let gridSlice = grid.dropFirst(column).prefix(span)
+                    let gridWidth = gridSlice.count == span ? gridSlice.reduce(0, +) : nil
+                    let width: Double
+                    if usesRecordedAutoFitGrid {
+                        width = grid[column]
+                    } else {
+                        // tcW is a preferred measure, not a raw twip scalar.
+                        // For unverified percentage/auto layouts retain known
+                        // grid slots or use a nominal width; never divide a
+                        // percentage (or the auto sentinel 0) by 20.
+                        width = Self.readCellAbsoluteWidth(preference) ?? gridWidth ?? 72.0 * Double(span)
+                    }
                     let fill = properties?.lmTableChild("shd")?.lmTableAttribute("fill")
                     let margins = Self.readMargins(properties?.lmTableChild("tcMar"), inherited: tableMargins)
                     let inheritedBorders = Self.cellBorders(
@@ -411,7 +433,7 @@ extension OOXMLPackage {
                     repeatsAsHeader: row.lmRepeatingTableHeader
                 )
             }
-            tables.append(OOXMLTableDescriptor(
+            var descriptor = OOXMLTableDescriptor(
                 id: tableID,
                 columnWidthsPoints: widths,
                 rowCount: rows.count,
@@ -438,7 +460,9 @@ extension OOXMLPackage {
                 indentPoints: indent,
                 availableWidthPoints: availableWidth,
                 containsNestedTables: containsNestedTables
-            ))
+            )
+            descriptor.usesRecordedAutoFitGrid = usesRecordedAutoFitGrid
+            tables.append(descriptor)
         }
         return OOXMLTableCatalog(tables: tables)
     }
@@ -1222,6 +1246,7 @@ extension OOXMLPackage {
         var layout: String?
         var alignment: String?
         var indent: Double = 0
+        var hasUnsupportedAutoFitGeometry = false
     }
 
     private static func tableStyleProperties(
@@ -1244,6 +1269,10 @@ extension OOXMLPackage {
             var result = style.lmTableChild("basedOn")?.lmTableAttribute("val")
                 .map { resolve($0, visited: visited) } ?? ResolvedTableStyle()
             let properties = style.lmTableChild("tblPr")
+            if let special = try? style.nodes(forXPath: ".//*[local-name()='tblCellSpacing' or local-name()='tblpPr' or local-name()='bidiVisual']"),
+               !special.isEmpty {
+                result.hasUnsupportedAutoFitGeometry = true
+            }
             result.margins = readMargins(
                 properties?.lmTableChild("tblCellMar"),
                 inherited: result.margins
@@ -1266,23 +1295,124 @@ extension OOXMLPackage {
         return resolve(styleID, visited: [])
     }
 
+    private static func readCellAbsoluteWidth(_ element: XMLElement?) -> Double? {
+        guard let element else { return nil }
+        switch element.lmTableAttribute("type") {
+        case nil, "dxa": return element.lmTablePositiveTwips("w")
+        default: return nil
+        }
+    }
+
+    /// Trust only a complete rectangle whose preferences agree with Word's
+    /// saved grid. This deliberately is not an AutoFit algorithm: no grid
+    /// synthesis or distribution based on a possibly different section width.
+    private static func canUseRecordedAutoFitGrid(
+        table: XMLElement, properties: XMLElement?, rows: [XMLElement],
+        gridNodes: [XMLElement], grid: [Double], preferredWidth: XMLElement?, availableWidth: Double
+    ) -> Bool {
+        guard let namespace = table.uri,
+              let parent = table.parent as? XMLElement, parent.uri == namespace, parent.lmTableLocalName == "body",
+              let properties, let preferredWidth, preferredWidth.uri == namespace,
+              table.lmTableElements.count == rows.count + 2,
+              table.lmTableElements.filter({ $0.lmTableLocalName == "tblPr" }).count == 1,
+              table.lmTableElements.filter({ $0.lmTableLocalName == "tblGrid" }).count == 1,
+              table.lmTableElements.allSatisfy({ $0.uri == namespace }),
+              !properties.lmTableElements.contains(where: {
+                  ["tblpPr", "tblOverlap", "tblCellSpacing", "bidiVisual", "tblPrChange"].contains($0.lmTableLocalName ?? "")
+              }),
+              !rows.isEmpty, (1...63).contains(grid.count), rows.count <= 512,
+              rows.count * grid.count <= 2_048, gridNodes.count == grid.count,
+              zip(gridNodes, grid).allSatisfy({ node, points in
+                  node.uri == namespace && node.lmTableLocalName == "gridCol"
+                      && node.attribute(forLocalName: "w", uri: namespace)?.stringValue
+                          .flatMap(Int.init).map { Double($0) / 20 } == points
+              }),
+              availableWidth.isFinite, availableWidth > 0 else { return false }
+        let total = grid.reduce(0, +)
+        // Word may round a preferred page-wide table differently from its
+        // stored grid (the Mac fixture differs by 10 twips). Require agreement
+        // to about one point, not mathematical equality of the two measures.
+        let tolerance = 1 + 0.05 * Double(grid.count)
+        guard total <= availableWidth + tolerance else { return false }
+        let percentages: Bool
+        let tableType = preferredWidth.attribute(forLocalName: "type", uri: namespace)?.stringValue
+        let tableMeasure = preferredWidth.attribute(forLocalName: "w", uri: namespace)?.stringValue
+        switch tableType {
+        case "auto":
+            guard tableMeasure == "0" else { return false }
+            percentages = false
+        case "pct":
+            guard let raw = tableMeasure.flatMap(Int.init),
+                  (1...5_000).contains(raw),
+                  abs(availableWidth * Double(raw) / 5_000 - total) <= tolerance else { return false }
+            percentages = true
+        default: return false
+        }
+        var reference: [Int]?
+        for row in rows {
+            let children = row.lmTableElements
+            let cells = children.filter { $0.lmTableLocalName == "tc" }
+            let rowProperties = children.filter { $0.lmTableLocalName == "trPr" }
+            guard cells.count == grid.count, rowProperties.count <= 1,
+                  children.count == cells.count + rowProperties.count,
+                  children.allSatisfy({ $0.uri == namespace }),
+                  rowProperties.allSatisfy({ props in
+                      !props.lmTableElements.contains {
+                          ["gridBefore", "gridAfter", "wBefore", "wAfter", "tblCellSpacing", "trPrChange"].contains($0.lmTableLocalName ?? "")
+                      }
+                  }) else { return false }
+            var values: [Int] = []
+            for (index, cell) in cells.enumerated() {
+                let children = cell.lmTableElements
+                let cellProperties = children.filter { $0.lmTableLocalName == "tcPr" }
+                guard cellProperties.count == 1,
+                      children.contains(where: { $0.lmTableLocalName == "p" }),
+                      children.allSatisfy({ $0.uri == namespace && ["tcPr", "p"].contains($0.lmTableLocalName ?? "") }),
+                      let props = cellProperties.first,
+                      !props.lmTableElements.contains(where: {
+                          ["gridSpan", "hMerge", "vMerge", "tcPrChange", "noWrap", "tcFitText", "textDirection"].contains($0.lmTableLocalName ?? "")
+                      }) else { return false }
+                let preferences = props.lmTableElements.filter { $0.lmTableLocalName == "tcW" }
+                guard preferences.count == 1, let width = preferences.first, width.uri == namespace,
+                      let measure = width.attribute(forLocalName: "w", uri: namespace)?.stringValue,
+                      let raw = Int(measure) else { return false }
+                let unit = width.attribute(forLocalName: "type", uri: namespace)?.stringValue
+                if percentages {
+                    guard unit == "pct", (1...5_000).contains(raw),
+                          abs(Double(raw) - grid[index] / total * 5_000) <= 1 else { return false }
+                } else {
+                    guard unit == "auto", raw == 0 else { return false }
+                }
+                values.append(raw)
+            }
+            if percentages && abs(values.reduce(0, +) - 5_000) > grid.count { return false }
+            if let reference, values != reference { return false }
+            reference = values
+        }
+        return true
+    }
+
     private static func readTableWidth(
         _ element: XMLElement?,
         availableWidth: Double,
         fallback: Double
     ) -> Double {
-        guard let element,
-              let raw = element.lmTableAttribute("w").flatMap(Double.init) else {
-            return fallback > 0 ? fallback : availableWidth
-        }
+        let baseline = fallback > 0 ? fallback : availableWidth
+        guard let element else { return baseline }
         switch element.lmTableAttribute("type") {
         case "pct":
-            // OOXML stores table percentages in fiftieths of one percent.
-            return availableWidth * raw / 5_000
-        case "auto", "nil":
-            return fallback > 0 ? fallback : availableWidth
-        default:
-            return raw / 20
+            // Transitional Word DOCX normally uses 1/50-percent increments;
+            // other valid producers can include an explicit percent sign.
+            guard let raw = element.lmTableAttribute("w") else { return baseline }
+            let scale = raw.hasSuffix("%")
+                ? Double(raw.dropLast()).map { $0 / 100 }
+                : Double(raw).map { $0 / 5_000 }
+            guard let scale, scale.isFinite, scale > 0,
+                  (availableWidth * scale).isFinite, availableWidth * scale <= 2_000 else { return baseline }
+            return availableWidth * scale
+        case nil, "dxa":
+            return element.lmTablePositiveTwips("w") ?? baseline
+        default: return baseline
         }
     }
 
@@ -1349,7 +1479,7 @@ enum OOXMLTableProjection {
             let table = NSTextTable()
             table.numberOfColumns = max(1, descriptor.columnWidthsPoints.count)
             table.collapsesBorders = true
-            table.layoutAlgorithm = descriptor.layoutMode == .fixed
+            table.layoutAlgorithm = descriptor.layoutMode == .fixed || descriptor.usesRecordedAutoFitGrid
                 ? .fixedLayoutAlgorithm
                 : .automaticLayoutAlgorithm
             table.setContentWidth(descriptor.widthPoints, type: .absoluteValueType)
@@ -1533,6 +1663,13 @@ private extension XMLElement {
         case nil, "on", "1", "true": return true
         default: return false
         }
+    }
+
+    var lmTableElements: [XMLElement] { children?.compactMap { $0 as? XMLElement } ?? [] }
+
+    func lmTablePositiveTwips(_ localName: String) -> Double? {
+        guard let points = lmTableTwips(localName), points.isFinite, points > 0, points <= 2_000 else { return nil }
+        return points
     }
 
     var lmTableIntValue: Int? { lmTableAttribute("val").flatMap(Int.init) }

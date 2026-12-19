@@ -988,6 +988,104 @@ struct OOXMLPackageTests {
             == package.parts.filter { $0.key != OOXMLPackage.mainDocumentPath })
     }
 
+    private func autoFitFixture(
+        tableWidth: String, grid: [String], widths: [String], layout: String = "",
+        secondRow: [String]? = nil, firstCellProperties: String = "", secondRowProperties: String = ""
+    ) throws -> (OOXMLPackage, String) {
+        let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let cols = grid.map { "<w:gridCol w:w=\"\($0)\"/>" }.joined()
+        let rows = [widths, secondRow ?? widths].enumerated().map { row, values in
+            let cells = values.enumerated().map { column, value in
+                "<w:tc><w:tcPr>\(value)\(row == 0 && column == 0 ? firstCellProperties : "")</w:tcPr>" +
+                    "<w:p><w:r><w:t>R\(row)C\(column)</w:t></w:r></w:p></w:tc>"
+            }.joined()
+            return "<w:tr>\(row == 1 ? secondRowProperties : "")\(cells)</w:tr>"
+        }.joined()
+        let body = "<w:tbl><w:tblPr>\(tableWidth)\(layout)</w:tblPr><w:tblGrid>\(cols)</w:tblGrid>\(rows)</w:tbl>"
+        let xml = """
+        <w:document xmlns:w="\(w)"><w:body><w:p><w:r><w:t>Intro</w:t></w:r></w:p>
+        \(body)<w:p><w:r><w:t>Tail</w:t></w:r></w:p>
+        <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:left="1701" w:right="850" w:top="1134" w:bottom="1134" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>
+        </w:body></w:document>
+        """
+        return (try rowFlagPackage(xml: xml), body)
+    }
+
+    @Test("Word AutoFit contents and page examples use saved widths without rewriting the layout")
+    func recordedAutoFitGridSurvivesRenderingAndTextEdits() throws {
+        let auto = #"<w:tcW w:w="0" w:type="auto"/>"#
+        let pct = [726, 2852, 1422].map { #"<w:tcW w:w="\#($0)" w:type="pct"/>"# }
+        let cases: [(String, [Int], [String])] = [
+            (#"<w:tblW w:w="0" w:type="auto"/>"#, [473, 1858, 926], [auto, auto, auto]),
+            (#"<w:tblW w:w="5000" w:type="pct"/>"#, [1357, 5330, 2658], pct)
+        ]
+        for (preferred, grid, values) in cases {
+            let (package, authoredTable) = try autoFitFixture(tableWidth: preferred, grid: grid.map(String.init), widths: values)
+            let catalog = try package.tableCatalog()
+            let table = try #require(catalog.tables.first)
+            let points = grid.map { Double($0) / 20 }
+            #expect(table.layoutMode == .automatic)
+            #expect(table.usesRecordedAutoFitGrid)
+            #expect(table.columnWidthsPoints == points)
+            #expect(table.cells.map(\.widthPoints) == points + points)
+            #expect(table.cells.map { $0.segments[0].widthPoints } == points + points)
+            #expect(table.widthPoints == points.reduce(0, +))
+            let projection = try package.editorProjection(from: NSAttributedString(string:
+                "Intro\nR0C0\nR0C1\nR0C2\nR1C0\nR1C1\nR1C2\nTail\n")).attributedString
+            let raw = projection.string as NSString
+            for index in values.indices {
+                let at = raw.range(of: "R0C\(index)").location
+                let style = try #require(projection.attribute(.paragraphStyle, at: at, effectiveRange: nil) as? NSParagraphStyle)
+                let block = try #require(style.textBlocks.first as? NSTextTableBlock)
+                #expect(block.table.layoutAlgorithm == .fixedLayoutAlgorithm)
+                #expect(abs(block.contentWidth - points[index]) < 0.001)
+            }
+            let original = OOXMLEditorSnapshot(attributedString: projection)
+            #expect(try package.applying(original: original, edited: original) == package.originalData)
+            let editing = NSMutableAttributedString(attributedString: projection)
+            editing.replaceCharacters(in: NSRange(location: 0, length: 5), with: "Begin")
+            let edited = try OOXMLPackage(data: package.applying(original: original, edited: .init(attributedString: editing)))
+            let main = try #require(edited.parts[OOXMLPackage.mainDocumentPath])
+            #expect(String(decoding: main, as: UTF8.self).contains(authoredTable))
+            #expect(try edited.tableCatalog() == catalog)
+            #expect(edited.parts.filter { $0.key != OOXMLPackage.mainDocumentPath }
+                == package.parts.filter { $0.key != OOXMLPackage.mainDocumentPath })
+        }
+    }
+
+    @Test("Invalid recorded grids and irregular AutoFit do not become fixed native projections")
+    func irregularAutoFitGridFailsClosedAndDoesNotUsePercentAsTwips() throws {
+        let pct = [726, 2852, 1422].map { #"<w:tcW w:w="\#($0)" w:type="pct"/>"# }
+        let preferred = #"<w:tblW w:w="5000" w:type="pct"/>"#
+        let grid = ["1357", "5330", "2658"]
+        let damaged = try autoFitFixture(tableWidth: preferred, grid: ["1357", "oops", "2658"], widths: pct).0
+        let absent = try autoFitFixture(tableWidth: preferred, grid: [], widths: pct).0
+        let ragged = try autoFitFixture(tableWidth: preferred, grid: grid, widths: pct, secondRow: Array(pct.prefix(2))).0
+        let merged = try autoFitFixture(tableWidth: preferred, grid: grid, widths: pct,
+            firstCellProperties: #"<w:gridSpan w:val="2"/>"#).0
+        let exception = try autoFitFixture(tableWidth: preferred, grid: grid, widths: pct,
+            secondRowProperties: "<w:tblPrEx/>").0
+        let impostorWidth = #"<w:tcW xmlns:x="urn:untrusted" x:w="726" w:type="pct"/>"#
+        let impostor = try autoFitFixture(tableWidth: preferred, grid: grid, widths: [impostorWidth] + Array(pct.dropFirst())).0
+        let reversedRatios = try autoFitFixture(tableWidth: preferred, grid: grid, widths: Array(pct.reversed())).0
+        let nonFinite = try autoFitFixture(tableWidth: preferred, grid: ["NaN", "INF", "-1"], widths: pct).0
+        let fixedWithPercent = try autoFitFixture(tableWidth: preferred, grid: grid, widths: pct,
+            layout: #"<w:tblLayout w:type="fixed"/>"#).0
+        for untrusted in [damaged, absent, ragged, merged, exception, impostor, reversedRatios, nonFinite, fixedWithPercent] {
+            let untrustedTable = try #require(untrusted.tableCatalog().tables.first)
+            #expect(!untrustedTable.usesRecordedAutoFitGrid)
+            #expect(untrustedTable.cells.allSatisfy { $0.widthPoints.isFinite && $0.widthPoints > 0 })
+            #expect(untrustedTable.cells.first?.widthPoints != Double(726) / 20)
+        }
+        let dxa = [1700, 2200, 3100].map { #"<w:tcW w:w="\#($0)" w:type="dxa"/>"# }
+        let fixed = try autoFitFixture(tableWidth: #"<w:tblW w:w="7000" w:type="dxa"/>"#,
+            grid: grid, widths: dxa, layout: #"<w:tblLayout w:type="fixed"/>"#).0
+        let table = try #require(fixed.tableCatalog().tables.first)
+        #expect(table.layoutMode == .fixed)
+        #expect(!table.usesRecordedAutoFitGrid)
+        #expect(table.cells.map(\.widthPoints) == [85, 110, 155, 85, 110, 155])
+    }
+
     private func optionalTableFlag(_ name: String, value: String?) -> String {
         guard let value else { return "" }
         return value.isEmpty ? "<w:\(name)/>" : "<w:\(name) w:val=\"\(value)\"/>"
