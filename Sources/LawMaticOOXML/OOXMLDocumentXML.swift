@@ -1,5 +1,6 @@
 #if os(macOS)
 import Foundation
+import AppKit
 
 struct OOXMLDocumentXML {
     private struct TextSlot {
@@ -146,6 +147,96 @@ struct OOXMLDocumentXML {
         Set(paragraphs.indices.filter { PenaltyML.protectsSeam(paragraphs[$0].element) })
     }
 
+    /// Relative UTF-16 spans come from the same authoritative slots as the
+    /// save writer. Only simple, direct authored prose is eligible; linked
+    /// text/structure and even an unrelated SDT enclosing a paragraph are not.
+    func penaltyInlineStyleSpans(at index: Int) -> [NSRange] {
+        let paragraph = paragraphs[index]
+        return paragraph.slots.compactMap { slot in
+            guard Self.isPenaltyInlineStyleSlot(slot, in: paragraph), !slot.originalText.isEmpty else { return nil }
+            return NSRange(location: slot.logicalOffsetUTF16, length: slot.originalText.utf16.count)
+        }
+    }
+
+    private static func isPenaltyInlineStyleSlot(_ slot: TextSlot, in paragraph: Paragraph) -> Bool {
+        guard let run = slot.run, run.parent === paragraph.element, slot.element.parent === run,
+              slot.element.firstAncestor(localName: "sdt") == nil,
+              run.uri == PenaltyML.word || run.uri == PenaltyML.strict else { return false }
+        let children = (run.children ?? []).compactMap { $0 as? XMLElement }
+        guard children.count == 1 || children.count == 2,
+              children.filter({ $0.localElementName == "t" }).count == 1,
+              children.allSatisfy({ $0.uri == run.uri && ["rPr", "t"].contains($0.localElementName) }) else { return false }
+        if let props = children.first(where: { $0.localElementName == "rPr" }) {
+            guard let prefix = run.prefix, let namespace = run.uri, (props.attributes ?? []).isEmpty,
+                  (props.children ?? []).allSatisfy({ node in
+                      if let element = node as? XMLElement {
+                          return OOXMLRunStyleChange.canCopyRunProperty(element, prefix: prefix, namespace: namespace)
+                      }
+                      return node.kind == .text && node.stringValue?.allSatisfy(\.isWhitespace) == true
+                  }) else { return false }
+        }
+        return true
+    }
+
+    /// Palette defined by WordprocessingML ST_HighlightColor. Arbitrary
+    /// colored run shading is a different operation and is not translated.
+    fileprivate static let inlineHighlightColors = [
+        "black": "000000", "blue": "0000FF", "cyan": "00FFFF", "green": "00FF00",
+        "magenta": "FF00FF", "red": "FF0000", "yellow": "FFFF00", "white": "FFFFFF",
+        "darkBlue": "000080", "darkCyan": "008080", "darkGreen": "008000", "darkMagenta": "800080",
+        "darkRed": "800000", "darkYellow": "808000", "darkGray": "808080", "lightGray": "C0C0C0"
+    ]
+
+    func projectInlinePresentation(into value: NSMutableAttributedString, paragraphTexts: [String]) {
+        guard PenaltyML.same(paragraphTexts, self.paragraphTexts) else { return }
+        func exactRGB(_ value: String) -> NSColor? {
+            guard value.utf8.count == 6, let packed = Int(value, radix: 16) else { return nil }
+            return NSColor(srgbRed: CGFloat((packed >> 16) & 255) / 255,
+                           green: CGFloat((packed >> 8) & 255) / 255,
+                           blue: CGFloat(packed & 255) / 255, alpha: 1)
+        }
+        var start = 0
+        for (index, line) in paragraphTexts.enumerated() {
+            for slot in paragraphs[index].slots {
+                let length = slot.originalText.utf16.count
+                guard length > 0, let run = slot.run,
+                      let props = PenaltyML.child(run, "rPr"),
+                      start + slot.logicalOffsetUTF16 + length <= value.length else { continue }
+                let span = NSRange(location: start + slot.logicalOffsetUTF16, length: length)
+                // Apple's import may produce a calibrated-space approximation
+                // of Word's fixed RGB. The authored value is already sRGB.
+                if let color = PenaltyML.child(props, "color"), PenaltyML.attr(color, "themeColor") == nil,
+                   let raw = PenaltyML.attr(color, "val"), let authored = exactRGB(raw) {
+                    value.addAttribute(.foregroundColor, value: authored, range: span)
+                }
+                if let name = PenaltyML.child(props, "highlight").flatMap({ PenaltyML.attr($0, "val") }) {
+                    if name == "none" { value.removeAttribute(.backgroundColor, range: span) }
+                    else if let rgb = Self.inlineHighlightColors[name], let color = exactRGB(rgb) {
+                        value.addAttribute(.backgroundColor, value: color, range: span)
+                    }
+                }
+                if let raw = PenaltyML.child(props, "vertAlign").flatMap({ PenaltyML.attr($0, "val") }),
+                   ["subscript", "superscript", "baseline"].contains(raw) {
+                    value.removeAttribute(.baselineOffset, range: span)
+                    if raw == "baseline" { value.removeAttribute(.superscript, range: span) }
+                    else { value.addAttribute(.superscript, value: raw == "subscript" ? -1 : 1, range: span) }
+                }
+            }
+            start += line.utf16.count + 1
+        }
+    }
+
+    private struct PenaltyFormattingWitness: Equatable {
+        let controlSignatures: [String]
+        let groups: [OOXMLPenaltyCalculation]
+
+        init(document: XMLDocument) throws {
+            controlSignatures = try PenaltyML.controls(in: document).map(PenaltyML.signature)
+            let data = document.xmlData(options: [.nodePreserveAll])
+            groups = try PenaltyML.Inventory(parts: [OOXMLPackage.mainDocumentPath: data]).groups.map(\.descriptor)
+        }
+    }
+
     private static func contentElements(in paragraph: XMLElement) -> [XMLElement] {
         let supported: Set<String> = ["t", "drawing", "tab", "br", "cr"]
         var result: [XMLElement] = []
@@ -205,6 +296,7 @@ struct OOXMLDocumentXML {
         }
 
         let protectedCalculations = protectedPenaltyParagraphs
+        var penaltyFormattingWitness: PenaltyFormattingWitness?
         var originalGlobalUTF16Offset = 0
         var editedGlobalUTF16Offset = 0
         for index in paragraphs.indices {
@@ -283,7 +375,12 @@ struct OOXMLDocumentXML {
                 return SlotUpdate(slot: slot, text: value, unchanged: unchanged, pieces: pieces)
             }
             if protectedCalculations.contains(index), updates.contains(where: \.changesFormatting) {
-                throw OOXMLPenaltyCalculationError.unsupportedCalculation
+                guard updates.allSatisfy({
+                    !$0.changesFormatting || ($0.unchanged && Self.isPenaltyInlineStyleSlot($0.slot, in: paragraph))
+                }) else { throw OOXMLPenaltyCalculationError.unsupportedCalculation }
+                if penaltyFormattingWitness == nil {
+                    penaltyFormattingWitness = try PenaltyFormattingWitness(document: document)
+                }
             }
             // All text slots of a mixed run must be mapped before any of its
             // original DOM nodes move. A per-slot split can detach later slots.
@@ -331,7 +428,14 @@ struct OOXMLDocumentXML {
             }
         }
 
-        return document.xmlData(options: [.nodePreserveAll])
+        let data = document.xmlData(options: [.nodePreserveAll])
+        if let before = penaltyFormattingWitness {
+            let reopened = try PenaltyML.parse(data)
+            guard try PenaltyFormattingWitness(document: reopened) == before,
+                  try Self(data: data).paragraphTexts.elementsEqual(editedParagraphs, by: Self.sameUTF16)
+            else { throw OOXMLPenaltyCalculationError.unsupportedCalculation }
+        }
+        return data
     }
 
     private static func sameUTF16(_ lhs: String, _ rhs: String) -> Bool {
@@ -478,6 +582,7 @@ struct OOXMLDocumentXML {
                 throw OOXMLPackageError.unsafeTextMapping
             }
             let change = OOXMLRunStyleChange(from: from?.style ?? .init(), to: to.style)
+            guard change.hasRepresentableHighlight else { throw OOXMLPackageError.unsafeRunFormatting }
             if pieces.last?.change == change {
                 pieces[pieces.count - 1].length += end - cursor
             } else {
@@ -1042,6 +1147,8 @@ private struct OOXMLRunStyleChange: Equatable {
     let underline: Bool?
     let strike: Bool?
     let color: String??
+    let highlight: String??
+    let vertical: Int?
     let size: Double??
     let font: String??
 
@@ -1051,11 +1158,24 @@ private struct OOXMLRunStyleChange: Equatable {
         underline = old.isUnderlined == new.isUnderlined ? nil : new.isUnderlined
         strike = old.isStruckThrough == new.isStruckThrough ? nil : new.isStruckThrough
         color = old.foregroundRGB == new.foregroundRGB ? nil : .some(new.foregroundRGB)
+        highlight = old.highlightRGB == new.highlightRGB ? nil : .some(new.highlightRGB)
+        vertical = old.verticalPosition == new.verticalPosition ? nil : new.verticalPosition
         size = old.fontSize == new.fontSize ? nil : .some(new.fontSize)
         font = old.fontName == new.fontName ? nil : .some(new.fontName)
     }
 
-    var isEmpty: Bool { bold == nil && italic == nil && underline == nil && strike == nil && color == nil && size == nil && font == nil }
+    private static let highlightNames = Dictionary(uniqueKeysWithValues:
+        OOXMLDocumentXML.inlineHighlightColors.map { ($0.value, $0.key) })
+
+    var hasRepresentableHighlight: Bool {
+        guard let value = highlight, let value else { return true }
+        return Self.highlightNames[value] != nil
+    }
+
+    var isEmpty: Bool {
+        bold == nil && italic == nil && underline == nil && strike == nil && color == nil
+            && size == nil && font == nil && highlight == nil && vertical == nil
+    }
 
     func apply(to run: XMLElement, prefix: String) {
         guard !isEmpty else { return }
@@ -1094,6 +1214,10 @@ private struct OOXMLRunStyleChange: Equatable {
         if let italic { set(property("i"), "val", italic ? "1" : "0") }
         if let strike { set(property("strike"), "val", strike ? "1" : "0") }
         if let underline { set(property("u"), "val", underline ? "single" : "none") }
+        if let highlight { set(property("highlight"), "val", highlight.flatMap { Self.highlightNames[$0] } ?? "none") }
+        if let vertical {
+            set(property("vertAlign"), "val", vertical < 0 ? "subscript" : vertical > 0 ? "superscript" : "baseline")
+        }
         if let color {
             if let color {
                 let node = property("color")

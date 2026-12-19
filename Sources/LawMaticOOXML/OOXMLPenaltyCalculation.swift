@@ -36,6 +36,11 @@ public extension NSAttributedString.Key {
     /// This paragraph owns protected calculation content; link updates go
     /// through the specialized atomic writer, not through TextKit formatting.
     static let ooxmlPenaltyParagraph = NSAttributedString.Key("ooxmlPenaltyParagraph")
+
+    /// Exact authored plain-run text adjacent to a calculation, not inside
+    /// any content control. This marker grants inline styling only; it
+    /// must never bypass the containing paragraph's text/structure guard.
+    static let ooxmlPenaltyInlineStyleSafe = NSAttributedString.Key("ooxmlPenaltyInlineStyleSafe")
 }
 
 public extension OOXMLPackage {

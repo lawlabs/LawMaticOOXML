@@ -10,6 +10,9 @@ public struct OOXMLEditorTextStyle: Equatable, Sendable {
     public var fontName: String?
     public var fontSize: Double?
     public var foregroundRGB: String?
+    public var highlightRGB: String?
+    /// -1 subscript, 0 baseline, 1 superscript.
+    public var verticalPosition: Int
 
     public init(
         isBold: Bool = false,
@@ -18,7 +21,7 @@ public struct OOXMLEditorTextStyle: Equatable, Sendable {
         isStruckThrough: Bool = false,
         fontName: String? = nil,
         fontSize: Double? = nil,
-        foregroundRGB: String? = nil
+        foregroundRGB: String? = nil, highlightRGB: String? = nil, verticalPosition: Int = 0
     ) {
         self.isBold = isBold
         self.isItalic = isItalic
@@ -27,6 +30,8 @@ public struct OOXMLEditorTextStyle: Equatable, Sendable {
         self.fontName = fontName
         self.fontSize = fontSize
         self.foregroundRGB = foregroundRGB
+        self.highlightRGB = highlightRGB
+        self.verticalPosition = verticalPosition
     }
 }
 
@@ -117,15 +122,13 @@ public struct OOXMLEditorSnapshot: Equatable, @unchecked Sendable {
         source.enumerateAttributes(in: fullRange) { attributes, range, _ in
             let font = attributes[.font] as? NSFont
             let traits = font.map { NSFontManager.shared.traits(of: $0) } ?? []
-            let color = (attributes[.foregroundColor] as? NSColor)?.usingColorSpace(.sRGB)
-            let rgb = color.map {
-                String(
-                    format: "%02X%02X%02X",
-                    Int(($0.redComponent * 255).rounded()),
-                    Int(($0.greenComponent * 255).rounded()),
-                    Int(($0.blueComponent * 255).rounded())
-                )
+            func rgb(_ key: NSAttributedString.Key) -> String? {
+                guard let color = (attributes[key] as? NSColor)?.usingColorSpace(.sRGB) else { return nil }
+                func component(_ scalar: CGFloat) -> Int { Int((min(1, max(0, scalar)) * 255).rounded()) }
+                return String(format: "%02X%02X%02X", component(color.redComponent),
+                              component(color.greenComponent), component(color.blueComponent))
             }
+            let vertical = attributes[.superscript] as? Int ?? 0
 
             runs.append(
                 TextRun(
@@ -137,7 +140,9 @@ public struct OOXMLEditorSnapshot: Equatable, @unchecked Sendable {
                         isStruckThrough: (attributes[.strikethroughStyle] as? Int ?? 0) != 0,
                         fontName: font?.familyName,
                         fontSize: font.map { Double($0.pointSize) },
-                        foregroundRGB: rgb
+                        foregroundRGB: rgb(.foregroundColor),
+                        highlightRGB: rgb(.backgroundColor),
+                        verticalPosition: vertical < 0 ? -1 : vertical > 0 ? 1 : 0
                     )
                 )
             )

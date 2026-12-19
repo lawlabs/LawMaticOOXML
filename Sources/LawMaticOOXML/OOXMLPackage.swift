@@ -195,6 +195,7 @@ public struct OOXMLPackage: @unchecked Sendable {
         }
 
 
+        document.projectInlinePresentation(into: mutable, paragraphTexts: OOXMLDocumentXML.editorParagraphTexts(mutable.string))
         let protectedPenalty = document.protectedPenaltyParagraphs
         if !protectedPenalty.isEmpty {
             let normalized = OOXMLDocumentXML.editorParagraphTexts(mutable.string)
@@ -205,6 +206,10 @@ public struct OOXMLPackage: @unchecked Sendable {
                 if length > 0, protectedPenalty.contains(index) {
                     mutable.addAttribute(.ooxmlPenaltyParagraph, value: true,
                                          range: NSRange(location: start, length: length))
+                    for span in document.penaltyInlineStyleSpans(at: index) where NSMaxRange(span) <= line.utf16.count {
+                        mutable.addAttribute(.ooxmlPenaltyInlineStyleSafe, value: true,
+                                             range: NSRange(location: start + span.location, length: span.length))
+                    }
                 }
                 start += length
             }

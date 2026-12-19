@@ -113,6 +113,69 @@ struct OOXMLPenaltyCalculationTests {
         #expect(try texts(updated).contains("ОСТАЛЬНОЙ ТЕКСТ"))
     }
 
+    @Test("Only direct prose beside a field can be formatted; controls and later paired updates are exact")
+    func formatsOnlyAdjacentProse() throws {
+        let seeded = try insert(draft("AFTER"))
+        let sample = try OOXMLPackage(data: seeded.settingPenaltyCalculation(group: "p1", values: ["debt": "АБВГ"]))
+        func project(_ package: OOXMLPackage) throws -> NSAttributedString {
+            let imported = try NSAttributedString(data: package.originalData,
+                options: [.documentType: NSAttributedString.DocumentType.officeOpenXML], documentAttributes: nil)
+            return try package.editorProjection(from: imported).attributedString
+        }
+        let original = try project(sample)
+        var span: NSRange?
+        original.enumerateAttribute(.ooxmlPenaltyInlineStyleSafe, in: NSRange(location: 0, length: original.length)) {
+            flag, range, stop in
+            if flag as? Bool == true, range.length >= 5 { span = range; stop.pointee = true }
+        }
+        let prose = try #require(span)
+        let field = (original.string as NSString).range(of: "АБВГ")
+        #expect(field.location != NSNotFound)
+        #expect(original.attribute(.ooxmlPenaltyInlineStyleSafe, at: field.location, effectiveRange: nil) == nil)
+        #expect(original.attribute(.ooxmlPenaltyParagraph, at: prose.location, effectiveRange: nil) as? Bool == true)
+
+        let style = NSMutableAttributedString(attributedString: original)
+        // Force a real split of a plain w:r immediately beside a field.
+        let slice = NSRange(location: prose.location + 1, length: 3)
+        style.addAttribute(.foregroundColor, value: NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1), range: slice)
+        style.addAttribute(.backgroundColor, value: NSColor.yellow, range: slice)
+        style.addAttribute(.superscript, value: 1, range: slice)
+        let result = try OOXMLPackage(data: sample.applying(original: .init(attributedString: original),
+                                                       edited: .init(attributedString: style)))
+        #expect(try texts(result) == texts(sample))
+        #expect(try result.penaltyCalculations() == sample.penaltyCalculations())
+        let sourceControls = try PenaltyML.controls(in: PenaltyML.parse(main(sample))).map(PenaltyML.signature)
+        #expect(try PenaltyML.controls(in: PenaltyML.parse(main(result))).map(PenaltyML.signature) == sourceControls)
+        #expect(result.parts.filter { $0.key != OOXMLPackage.mainDocumentPath }
+                == sample.parts.filter { $0.key != OOXMLPackage.mainDocumentPath })
+        let reopened = OOXMLEditorSnapshot(attributedString: try project(result))
+        #expect(reopened.textStyle(atUTF16Offset: slice.location)?.foregroundRGB == "FF0000")
+        #expect(reopened.textStyle(atUTF16Offset: slice.location)?.highlightRGB == "FFFF00")
+        #expect(reopened.textStyle(atUTF16Offset: slice.location)?.verticalPosition == 1)
+        let second = try OOXMLPackage(data: result.settingPenaltyCalculation(group: "p1", values: ["debt": "ЕЖЗИ"]))
+        #expect(try texts(second).filter { $0.contains("ЕЖЗИ") }.count == 2)
+        #expect(try second.penaltyCalculations().first?.fields.first(where: { $0.key == "debt" })?.copiesDiffer == false)
+
+        style.addAttribute(.foregroundColor, value: NSColor.red, range: field)
+        #expect(throws: OOXMLPenaltyCalculationError.unsupportedCalculation) {
+            _ = try sample.applying(original: .init(attributedString: original), edited: .init(attributedString: style))
+        }
+    }
+
+    @Test("An unsupported arbitrary highlight does not masquerade as an editable Word highlight")
+    func rejectsNonWordHighlightColor() throws {
+        let sample = try insert(draft("AFTER"))
+        let imported = try NSAttributedString(data: sample.originalData,
+            options: [.documentType: NSAttributedString.DocumentType.officeOpenXML], documentAttributes: nil)
+        let original = try sample.editorProjection(from: imported).attributedString
+        let copy = NSMutableAttributedString(attributedString: original)
+        let range = (original.string as NSString).range(of: "AFTER")
+        copy.addAttribute(.backgroundColor, value: NSColor(srgbRed: 0.1, green: 0.2, blue: 0.3, alpha: 1), range: range)
+        #expect(throws: OOXMLPackageError.unsafeRunFormatting) {
+            try sample.validate(original: .init(attributedString: original), edited: .init(attributedString: copy))
+        }
+    }
+
     @Test("Bypass API cannot format a field, erase its group seam, or reshape its linked grid")
     func protectsAllOrdinaryWriters() throws {
         let sample = try insert(draft("BEFORE"))
