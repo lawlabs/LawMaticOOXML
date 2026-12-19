@@ -26,7 +26,9 @@ public extension OOXMLPackage {
 
     /// Records a single explicit insertion, deletion, or replacement in a plain
     /// top-level main-story paragraph, using the editor's XML paragraph index and
-    /// paragraph-local UTF-16 range. Does not enable global Track Changes.
+    /// paragraph-local UTF-16 range. Existing independent inline marks stay
+    /// immutable; a supported edit must remain in one plain-text interval.
+    /// Does not enable or change the global Track Changes setting.
     func recordingReviewTextChange(paragraphIndex: Int, range: NSRange,
                                    expectedParagraph: String, replacement: String,
                                    author: String, date: Date) throws -> Data {
@@ -45,6 +47,16 @@ public extension OOXMLPackage {
 private enum TrackedTextEdit {
     static let bad = OOXMLReviewRevisionEditingError.unsupportedOrStale
     typealias XML = InlineReviewRevisions
+
+    private struct PlainRegion {
+        let start: Int
+        let end: Int
+        let runs: [XMLElement]
+        /// First immutable following sibling, if this interval has no runs.
+        let followingRevision: XMLElement?
+        /// Continue the previous insertion style at an empty final interval.
+        let previousInsertionRun: XMLElement?
+    }
 
     static func main(_ package: OOXMLPackage) throws -> (XMLDocument, String, XMLElement) {
         guard let data = package.parts[OOXMLPackage.mainDocumentPath] else { throw bad }
@@ -97,13 +109,17 @@ private enum TrackedTextEdit {
         var target: XMLElement?
         var count = 0, visits = 0, fieldDepth = 0
         var liveRanges = Set<String>(), ids = Set<Int64>()
+        var revisionIDCounts: [Int64: Int] = [:]
         func walk(_ node: XMLElement, depth: Int, hidden: Bool) throws {
             visits += 1
             guard visits <= 80_000, depth <= 96 else { throw bad }
             let name = node.localName ?? "", own = node.uri == word
             let hidden = hidden || !own ||
                 ["drawing", "pict", "object", "txbxContent", "AlternateContent", "altChunk"].contains(name)
-            if let id = XML.identifier(node, word: word) { ids.insert(id) }
+            if let id = XML.identifier(node, word: word) {
+                ids.insert(id)
+                if own && XML.allRevisionIDs.contains(name) { revisionIDCounts[id, default: 0] += 1 }
+            }
             if !hidden {
                 if name == "fldChar" {
                     switch XML.attribute(node, "fldCharType", word: word) {
@@ -133,8 +149,9 @@ private enum TrackedTextEdit {
               let pName = p.name, let colon = pName.lastIndex(of: ":") else { throw bad }
         let prefix = String(pName[...colon])
         let children = XML.elements(p)
-        // Do not infer inside a pre-existing change or proofing/anchor span.
-        guard children.allSatisfy({ ["pPr", "r"].contains($0.localName ?? "") }),
+        // Treat primitive existing inline wrappers as opaque siblings, not
+        // text runs to redistribute. Other paragraph markup remains out of scope.
+        guard children.allSatisfy({ ["pPr", "r", "ins", "del"].contains($0.localName ?? "") }),
               (p.children ?? []).allSatisfy({ $0 is XMLElement || ($0.kind == .text && ($0.stringValue ?? "").allSatisfy(\.isWhitespace)) })
               else { throw bad }
 
@@ -142,20 +159,78 @@ private enum TrackedTextEdit {
         try OOXMLDocumentXML.materializeLiteralSpaceNodes(in: doc)
         guard try XML.witness(doc, word: word) == original else { throw bad }
 
-        let runs = children.filter { $0.localName == "r" }
-        var actual = ""
-        for run in runs {
+        func plainRunText(_ run: XMLElement, elementName: String) throws -> String {
             guard (run.namespaces ?? []).isEmpty,
-                  (run.children ?? []).allSatisfy({ $0 is XMLElement || ($0.kind == .text && ($0.stringValue ?? "").allSatisfy(\.isWhitespace)) }),
-                  !XML.elements(run).filter({ $0.localName == "t" }).isEmpty else { throw bad }
-            let texts = XML.elements(run).filter { $0.localName == "t" }
-            for text in texts {
+                  (run.children ?? []).allSatisfy({ $0 is XMLElement || ($0.kind == .text && ($0.stringValue ?? "").allSatisfy(\.isWhitespace)) })
+            else { throw bad }
+            let texts = XML.elements(run).filter { $0.localName == elementName }
+            guard !texts.isEmpty else { throw bad }
+            return try texts.map { text in
                 guard (text.namespaces ?? []).isEmpty,
                       (text.children ?? []).allSatisfy({ $0.kind == .text }) else { throw bad }
-                actual += OOXMLDocumentXML.literalWordText(in: text)
+                return OOXMLDocumentXML.literalWordText(in: text)
+            }.joined()
+        }
+
+        let start = range.location, end = start + range.length
+        var actual = ""
+        var displayOffset = 0, plainStart = 0
+        var plainRuns: [XMLElement] = []
+        var previousInsertionRun: XMLElement?
+        var regions: [PlainRegion] = []
+        var previousInsertions: [Range<Int>] = []
+        var previousDeletions = Set<Int>()
+        for child in children {
+            switch child.localName {
+            case "pPr":
+                continue
+            case "r":
+                let value = try plainRunText(child, elementName: "t")
+                actual += value
+                displayOffset += value.utf16.count
+                plainRuns.append(child)
+            case "ins", "del":
+                guard let revisionID = XML.identifier(child, word: word),
+                      revisionIDCounts[revisionID] == 1,
+                      XML.simpleRevisionWrapper(child, word: word) else { throw bad }
+                regions.append(.init(start: plainStart, end: displayOffset, runs: plainRuns,
+                                     followingRevision: child, previousInsertionRun: previousInsertionRun))
+                plainRuns = []
+                let runs = XML.elements(child)
+                let insertion = child.localName == "ins"
+                let value = try runs.map { try plainRunText($0, elementName: insertion ? "t" : "delText") }.joined()
+                guard !value.isEmpty else { throw bad }
+                if insertion {
+                    previousInsertions.append(displayOffset..<(displayOffset + value.utf16.count))
+                    actual += value
+                    displayOffset += value.utf16.count
+                    previousInsertionRun = runs.last
+                } else {
+                    previousDeletions.insert(displayOffset)
+                    previousInsertionRun = nil
+                }
+                plainStart = displayOffset
+            default: throw bad
             }
         }
-        guard actual.utf8.elementsEqual(expected.utf8) else { throw bad }
+        regions.append(.init(start: plainStart, end: displayOffset, runs: plainRuns,
+                             followingRevision: nil, previousInsertionRun: previousInsertionRun))
+        guard actual.utf8.elementsEqual(expected.utf8),
+              !previousDeletions.contains(where: { start <= $0 && $0 <= end }) else { throw bad }
+        if range.length == 0 {
+            // At the validated end of an insertion, place a new sibling to
+            // its right. Otherwise a caret at an insertion's start is unsafe.
+            let continuesPrevious = previousInsertions.contains { $0.upperBound == start }
+            guard !previousInsertions.contains(where: {
+                ($0.lowerBound < start && start < $0.upperBound)
+                    || ($0.lowerBound == start && !continuesPrevious)
+            }) else { throw bad }
+        } else {
+            guard !previousInsertions.contains(where: { $0.lowerBound < end && start < $0.upperBound })
+            else { throw bad }
+        }
+        guard let region = regions.first(where: { $0.start <= start && end <= $0.end }) else { throw bad }
+        let runs = region.runs
 
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
@@ -188,8 +263,7 @@ private enum TrackedTextEdit {
         }
         var before: [XMLElement] = [], removed: [XMLElement] = [], tail: [XMLElement] = []
         var insertionStyle: XMLElement?
-        var offset = 0
-        let start = range.location, end = start + range.length
+        var offset = region.start
         for run in runs {
             var a: [XMLElement] = [], b: [XMLElement] = [], c: [XMLElement] = []
             let beginning = offset
@@ -225,8 +299,13 @@ private enum TrackedTextEdit {
             if !c.isEmpty { tail.append(try copiedRun(run, with: c)) }
         }
         guard (range.length == 0) == removed.isEmpty else { throw bad }
-        let following = runs.first.flatMap { first in p.children?.firstIndex(where: { $0 === first }) }
-            ?? (p.children?.count ?? 0)
+        let following: Int
+        if let sourceSibling = runs.first ?? region.followingRevision {
+            guard let index = p.children?.firstIndex(where: { $0 === sourceSibling }) else { throw bad }
+            following = index
+        } else {
+            following = p.children?.count ?? 0
+        }
         runs.forEach { $0.detach() }
         var candidate = before
         if !removed.isEmpty {
@@ -236,11 +315,24 @@ private enum TrackedTextEdit {
         }
         if !replacement.isEmpty {
             let insertion = wrapper("ins")
-            insertion.addChild(try copiedRun(insertionStyle, with: [textNode("t", replacement)]))
+            insertion.addChild(try copiedRun(insertionStyle ?? region.previousInsertionRun,
+                                               with: [textNode("t", replacement)]))
             candidate.append(insertion)
         }
         candidate += tail
         for (i, node) in candidate.enumerated() { p.insertChild(node, at: following + i) }
+        // The approved plain interval alone was replaced; all other source
+        // siblings (including every preexisting revision) remain untouched.
+        func visibleText(of paragraph: XMLElement) throws -> String {
+            try XML.elements(paragraph).map { node in
+                switch node.localName {
+                case "r": return try plainRunText(node, elementName: "t")
+                case "ins": return try XML.elements(node).map { try plainRunText($0, elementName: "t") }.joined()
+                default: return ""
+                }
+            }.joined()
+        }
+        guard try visibleText(of: p).utf8.elementsEqual(after.utf8) else { throw bad }
         let witness = try XML.witness(doc, word: word)
         let result = doc.xmlData(options: [.nodePreserveAll])
         guard try XML.witness(XML.parse(result), word: word) == witness else { throw bad }

@@ -100,6 +100,89 @@ struct OOXMLReviewTextRecordingTests {
             .reviewCatalog().items.first?.paragraphIndex == 1)
     }
 
+    private func existingRevisionXML(_ package: OOXMLPackage, ids: Set<String>) throws -> [String] {
+        let xml = try InlineReviewRevisions.parse(#require(package.parts[OOXMLPackage.mainDocumentPath]))
+        return try xml.nodes(forXPath: "//*[local-name()='ins' or local-name()='del']")
+            .compactMap { $0 as? XMLElement }
+            .filter { ids.contains(InlineReviewRevisions.attribute($0, "id", word: Self.w) ?? "") }
+            .map { $0.xmlString(options: [.nodePreserveAll]) }
+    }
+
+    @Test("Independent typing bursts at a previous insertion end retain every earlier wrapper")
+    func sequentialInsertionsAndPlainEdits() throws {
+        let source = try sample(#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Начало</w:t></w:r></w:p>"#,
+                                settings: "<w:trackRevisions/>")
+        let first = try record(source, 0, NSRange(location: 6, length: 0), "Начало", " 👩🏽‍💻")
+        let firstText = "Начало 👩🏽‍💻"
+        let second = try record(first, 0, NSRange(location: firstText.utf16.count, length: 0), firstText, " затем")
+        let secondText = firstText + " затем"
+        let third = try record(second, 0, NSRange(location: secondText.utf16.count, length: 0), secondText, " ещё")
+        #expect(try existingRevisionXML(first, ids: ["0"]) == existingRevisionXML(third, ids: ["0"]))
+        #expect(try existingRevisionXML(second, ids: ["0", "1"]) == existingRevisionXML(third, ids: ["0", "1"]))
+        let previous = try third.reviewCatalog().items
+        #expect(previous.map(\.text) == [" 👩🏽‍💻", " затем", " ещё"])
+        #expect(previous.allSatisfy { $0.kind == .insertion })
+        let originalText = "Начало 👩🏽‍💻 затем ещё"
+        let removal = try record(third, 0, NSRange(location: 0, length: 1), originalText, "")
+        #expect(try existingRevisionXML(third, ids: ["0", "1", "2"]) == existingRevisionXML(removal, ids: ["0", "1", "2"]))
+        let confirmed = try removal.reviewCatalog().items
+        #expect(confirmed.first?.kind == .deletion && confirmed.first?.text == "Н")
+        #expect(confirmed.allSatisfy { $0.paragraphText == "ачало 👩🏽‍💻 затем ещё" })
+        #expect(removal.parts.filter { $0.key != OOXMLPackage.mainDocumentPath }
+                == source.parts.filter { $0.key != OOXMLPackage.mainDocumentPath })
+    }
+
+    @Test("Existing foreign marks remain in place and ambiguous caret or overlapping replacements refuse")
+    func immutableEarlierRevisions() throws {
+        let source = try sample("""
+        <w:p><w:r><w:t xml:space="preserve">до </w:t></w:r>
+        <w:ins w:id="8" w:author="Другой рецензент"><w:r><w:rPr><w:i/></w:rPr><w:t>вставка</w:t></w:r></w:ins>
+        <w:r><w:t xml:space="preserve"> рядом </w:t></w:r>
+        <w:del w:id="9" w:author="Другой рецензент"><w:r><w:delText> удалено </w:delText></w:r></w:del>
+        <w:r><w:t xml:space="preserve">дальше дальше</w:t></w:r></w:p>
+        """)
+        let original = "до вставка рядом дальше дальше"
+        let denied = [NSRange(location: 3, length: 0), NSRange(location: 6, length: 0),
+                      NSRange(location: 7, length: 3), NSRange(location: 2, length: 2),
+                      NSRange(location: 17, length: 0), NSRange(location: 16, length: 1),
+                      NSRange(location: 17, length: 1), NSRange(location: 16, length: 2)]
+        for r in denied {
+            #expect(throws: OOXMLReviewRevisionEditingError.unsupportedOrStale) {
+                try record(source, 0, r, original, "X")
+            }
+        }
+        let prior = try existingRevisionXML(source, ids: ["8", "9"])
+        for (r, value, expected) in [(NSRange(location: 0, length: 2), "раньше", "раньше вставка рядом дальше дальше"),
+                                      (NSRange(location: 10, length: 0), "!", "до вставка! рядом дальше дальше"),
+                                      (NSRange(location: 24, length: 6), "после", "до вставка рядом дальше после")] {
+            let updated = try record(source, 0, r, original, value)
+            #expect(try existingRevisionXML(updated, ids: ["8", "9"]) == prior)
+            #expect(try updated.reviewCatalog().items.allSatisfy { $0.paragraphText == expected })
+        }
+    }
+
+    @Test("Native Word input accepts a new mark after the genuine replacement without restyling it")
+    func continuedNativeWordReplacement() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let source = env["LAWMATIC_WORD_REPLACEMENT_SOURCE"] else { return }
+        let package = try OOXMLPackage(data: Data(contentsOf: URL(fileURLWithPath: source)))
+        let old = "Неустойка: 150 000 рублей."
+        let changed = (old as NSString).range(of: "150 000")
+        let bytes = try package.recordingReviewTextChange(paragraphIndex: 0,
+                                                          range: NSRange(location: NSMaxRange(changed), length: 0),
+                                                          expectedParagraph: old, replacement: " ровно",
+                                                          author: "LawMatic QA", date: date)
+        let updated = try OOXMLPackage(data: bytes)
+        let sourceCards = try package.reviewCatalog().items
+        let savedCards = try updated.reviewCatalog().items
+        #expect(savedCards.count == 3 && sourceCards.count == 2)
+        #expect(savedCards.prefix(2).map(\.editableRevisionWitness) == sourceCards.map(\.editableRevisionWitness))
+        #expect(savedCards.allSatisfy { $0.paragraphText == "Неустойка: 150 000 ровно рублей." })
+        if let output = env["LAWMATIC_TRACKED_TEXT_WORD_OUTPUT"] {
+            try bytes.write(to: URL(fileURLWithPath: output).appendingPathComponent("qa-native-sequential.docx"))
+        }
+    }
+
     @Test func nativeWordSource() throws {
         let env = ProcessInfo.processInfo.environment
         guard let source = env["LAWMATIC_TRACKED_TEXT_WORD_SOURCE"] else { return }
