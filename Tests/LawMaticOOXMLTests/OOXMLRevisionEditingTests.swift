@@ -73,6 +73,131 @@ struct OOXMLRevisionEditingTests {
         #expect(try package.reviewCatalog().items == items)
     }
 
+    private func insertion(_ id: Int, _ value: String) -> String {
+        #"<w:ins w:id="\#(id)" w:author="One Reviewer" w:date="2026-01-02T03:04:05Z">\#(run(value))</w:ins>"#
+    }
+
+    private func deletion(_ id: Int, _ value: String) -> String {
+        #"<w:del w:id="\#(id)" w:author="One Reviewer" w:date="2026-01-02T03:04:05Z"><w:r><w:delText xml:space="preserve">\#(value)</w:delText></w:r></w:del>"#
+    }
+
+    @Test("Explicit two-mark decision changes only that pair in either order")
+    func resolvesExplicitReplacement() throws {
+        for firstIsInsert in [false, true] {
+            let ins = insertion(11, "150 000")
+            let del = deletion(12, "120 000")
+            let chosen = firstIsInsert ? ins + del : del + ins
+            let independent = insertion(13, "Б")
+            let plain = try sample("""
+                <w:p>\(run("⚖️ сумма: "))\(chosen)\(independent)\(run(" конец."))</w:p>
+                <w:p><w:commentRangeStart w:id="9"/>\(run("Другой абзац"))
+                <w:commentRangeEnd w:id="9"/><w:r><w:commentReference w:id="9"/></w:r></w:p>
+                """)
+            let package = try OOXMLPackage(data: plain.dataByUpdatingParts(updating: [
+                "word/_rels/document.xml.rels": Data("""
+                    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                    <Relationship Id="comment" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>
+                    </Relationships>
+                    """.utf8),
+                "word/comments.xml": Data("""
+                    <w:comments xmlns:w="\(Self.w)"><w:comment w:id="9" w:author="Reviewer">
+                    <w:p><w:r><w:t>Оставить примечание</w:t></w:r></w:p></w:comment></w:comments>
+                    """.utf8)
+            ]))
+            let cards = try package.reviewCatalog().items
+            let addition = try #require(cards.first { $0.text == "150 000" })
+            let removal = try #require(cards.first { $0.text == "120 000" })
+            let note = try #require(cards.first { $0.kind == .comment })
+            #expect(package.canResolveReviewRevision(addition) && package.canResolveReviewRevision(removal))
+            let preview = try package.reviewReplacementPreview(addition, removal)
+            #expect(preview.oldText == "120 000" && preview.newText == "150 000")
+            #expect(try package.reviewReplacementPreview(removal, addition) == preview)
+            for accept in [false, true] {
+                let output = try OOXMLPackage(data: package.resolvingReviewReplacement(removal, addition, accept: accept))
+                let amount = accept ? "150 000" : "120 000"
+                #expect(try paragraphText(output) == ["⚖️ сумма: \(amount)Б конец.", "Другой абзац"])
+                let retained = try output.reviewCatalog().items
+                #expect(retained.count == 2 && retained.first?.text == "Б")
+                #expect(retained.last == note)
+                #expect(output.parts.filter { $0.key != OOXMLPackage.mainDocumentPath }
+                    == package.parts.filter { $0.key != OOXMLPackage.mainDocumentPath })
+            }
+        }
+    }
+
+    @Test("Rejects a duplicate selection, separate paragraphs, a third mark between, or an active annotation")
+    func replacementRefusals() throws {
+        let ins = insertion(11, "новое")
+        let del = deletion(12, "старое")
+        let another = insertion(13, "другая")
+        let bodies = [
+            "<w:p>\(ins)</w:p><w:p>\(del)</w:p>",
+            "<w:p>\(ins)\(another)\(del)</w:p>",
+            "<w:p>\(ins)\(run(" "))\(del)</w:p>",
+            #"<w:p><w:commentRangeStart w:id="9"/>\#(ins)\#(del)<w:commentRangeEnd w:id="9"/><w:r><w:commentReference w:id="9"/></w:r></w:p>"#
+        ]
+        for body in bodies {
+            let package = try sample(body)
+            let cards = try package.reviewCatalog().items
+            let i = try #require(cards.first { $0.text == "новое" })
+            let d = try #require(cards.first { $0.text == "старое" })
+            #expect(throws: OOXMLReviewRevisionEditingError.unsupportedOrStale) {
+                try package.resolvingReviewReplacement(i, d, accept: true)
+            }
+        }
+        let package = try sample("<w:p>\(ins)\(del)</w:p>")
+        let cards = try package.reviewCatalog().items
+        let first = try #require(cards.first)
+        #expect(throws: OOXMLReviewRevisionEditingError.unsupportedOrStale) {
+            try package.reviewReplacementPreview(first, first)
+        }
+        let moved = try sample("<w:p>\(run("prefix paragraph"))</w:p><w:p>\(ins)\(del)</w:p>")
+        #expect(throws: OOXMLReviewRevisionEditingError.unsupportedOrStale) {
+            try moved.resolvingReviewReplacement(cards[0], cards[1], accept: false)
+        }
+    }
+
+    @Test("Preview includes full original literals beyond the excerpt and detects stale hidden tails")
+    func exactLongRevisionText() throws {
+        let prefix = String(repeating: "а", count: 2_010)
+        let old = prefix + "OLD-TAIL"
+        let new = " " + prefix + "NEW-TAIL "
+        let package = try sample("<w:p>\(run("Начало " ))\(deletion(7, old))\(insertion(8, new))\(run(" конец"))</w:p>")
+        let cards = try package.reviewCatalog().items
+        #expect(cards.allSatisfy { $0.text.utf16.count <= 2_000 })
+        let preview = try package.reviewReplacementPreview(cards[0], cards[1])
+        #expect(preview.oldText == old && preview.newText == new)
+        let newer = try sample("<w:p>\(run("Начало " ))\(deletion(7, prefix + "CHANGED"))\(insertion(8, new))\(run(" конец"))</w:p>")
+        let newerCards = try newer.reviewCatalog().items
+        #expect(newerCards[0].text == cards[0].text && newerCards[0].id == cards[0].id)
+        #expect(throws: OOXMLReviewRevisionEditingError.unsupportedOrStale) {
+            try newer.reviewReplacementPreview(cards[0], cards[1])
+        }
+    }
+
+    @Test("Optional native Microsoft Word replacement sample round-trips both decisions")
+    func nativeWordReplacementWitness() throws {
+        guard let input = ProcessInfo.processInfo.environment["LAWMATIC_WORD_REPLACEMENT_SOURCE"] else { return }
+        let source = try OOXMLPackage(data: Data(contentsOf: URL(fileURLWithPath: input)))
+        let cards = try source.reviewCatalog().items
+        let del = try #require(cards.first { $0.kind == .deletion })
+        let ins = try #require(cards.first { $0.kind == .insertion })
+        let preview = try source.reviewReplacementPreview(del, ins)
+        #expect(preview.oldText == "120 000" && preview.newText == "150 000")
+        for accept in [true, false] {
+            let data = try source.resolvingReviewReplacement(ins, del, accept: accept)
+            let result = try OOXMLPackage(data: data)
+            let amount = accept ? "150 000" : "120 000"
+            #expect(try paragraphText(result) == ["Неустойка: \(amount) рублей."])
+            #expect(try result.reviewCatalog().items.isEmpty)
+            #expect(result.parts.filter { $0.key != OOXMLPackage.mainDocumentPath }
+                == source.parts.filter { $0.key != OOXMLPackage.mainDocumentPath })
+            if let dir = ProcessInfo.processInfo.environment["LAWMATIC_WORD_REPLACEMENT_WITNESSES"] {
+                try data.write(to: URL(fileURLWithPath: dir).appendingPathComponent("pair-\(accept ? "accept" : "reject").docx"))
+            }
+        }
+    }
+
     @Test("Equal revision snippets select by source ordinal, not matching text")
     func selectsUniqueSource() throws {
         let a = "<w:ins w:id=\"1\" w:author=\"QA\">\(run("совпадение"))</w:ins>"

@@ -1,13 +1,20 @@
 #if os(macOS)
 import Foundation
 
-/// Deliberately limited to one independent, inline insertion/deletion.
+/// Unsupported, invalid, or no longer current inline review selection.
 public enum OOXMLReviewRevisionEditingError: LocalizedError, Equatable {
     case unsupportedOrStale
 
     public var errorDescription: String? {
         "Это исправление нельзя безопасно принять или отклонить. Документ не изменён."
     }
+}
+
+/// The complete XML text of an explicitly selected pair. No inference is
+/// made about whether neighboring marks were authored as one change.
+public struct OOXMLReviewReplacementPreview: Equatable, Sendable {
+    public let oldText: String
+    public let newText: String
 }
 
 public extension OOXMLPackage {
@@ -29,7 +36,24 @@ public extension OOXMLPackage {
               source.items.contains(item), let target = source.targets[item.id] else {
             throw OOXMLReviewRevisionEditingError.unsupportedOrStale
         }
-        let xml = try source.resolving(target, accept: accept)
+        return try reviewCandidate(mainXML: source.resolving(target, accept: accept))
+    }
+
+    /// Requires two independently resolvable selections in the exact source:
+    /// one deletion and one insertion, both adjacent in the same paragraph.
+    func reviewReplacementPreview(_ first: OOXMLReviewItem, _ second: OOXMLReviewItem) throws -> OOXMLReviewReplacementPreview {
+        try InlineReviewRevisions(package: self).replacement(first, second).preview
+    }
+
+    /// Resolves only the two marks explicitly chosen by the caller in one
+    /// verified XML transformation and one new package candidate.
+    func resolvingReviewReplacement(_ first: OOXMLReviewItem, _ second: OOXMLReviewItem, accept: Bool) throws -> Data {
+        let source = try InlineReviewRevisions(package: self)
+        let pair = try source.replacement(first, second)
+        return try reviewCandidate(mainXML: source.resolving(pair, accept: accept))
+    }
+
+    private func reviewCandidate(mainXML xml: Data) throws -> Data {
         let candidate = try dataByUpdatingParts(updating: [Self.mainDocumentPath: xml])
         let reopened = try OOXMLPackage(data: candidate)
         guard reopened.parts.filter({ $0.key != Self.mainDocumentPath })
@@ -87,6 +111,15 @@ struct InlineReviewRevisions {
     struct Target {
         let node: XMLElement
         let isInsertion: Bool
+    }
+
+    struct Replacement {
+        let parent: XMLElement
+        let deletion: Target
+        let insertion: Target
+        let prefix: String
+        let suffix: String
+        let preview: OOXMLReviewReplacementPreview
     }
 
     let document: XMLDocument
@@ -163,40 +196,103 @@ struct InlineReviewRevisions {
         self.targets = targets
     }
 
+    func replacement(_ first: OOXMLReviewItem, _ second: OOXMLReviewItem) throws -> Replacement {
+        guard first.id != second.id, first.editableRevisionWitness != nil, second.editableRevisionWitness != nil,
+              items.contains(first), items.contains(second),
+              let one = targets[first.id], let two = targets[second.id], one.isInsertion != two.isInsertion,
+              let parent = one.node.parent as? XMLElement, two.node.parent === parent,
+              let siblings = parent.children,
+              let a = siblings.firstIndex(where: { $0 === one.node }),
+              let b = siblings.firstIndex(where: { $0 === two.node }),
+              siblings[(min(a,b) + 1)..<max(a,b)].allSatisfy({
+                  $0.kind == .text && $0.stringValue?.allSatisfy(\.isWhitespace) == true
+              }) else { throw Self.bad }
+        let deletion = one.isInsertion ? two : one
+        let insertion = one.isInsertion ? one : two
+        let prefix = siblings.prefix(min(a,b)).compactMap { $0 as? XMLElement }
+            .map(visibleText).joined()
+        let suffix = siblings.suffix(from: max(a,b) + 1).compactMap { $0 as? XMLElement }
+            .map(visibleText).joined()
+        let oldText = revisionText(deletion), newText = revisionText(insertion)
+        let rendered = prefix + newText + suffix
+        let insertItem = one.isInsertion ? first : second
+        guard !oldText.isEmpty, !newText.isEmpty,
+              let firstParagraph = first.paragraphText, let secondParagraph = second.paragraphText,
+              firstParagraph.utf16.elementsEqual(rendered.utf16), secondParagraph.utf16.elementsEqual(rendered.utf16),
+              insertItem.paragraphOffset == prefix.utf16.count, insertItem.paragraphLength == newText.utf16.count
+        else { throw Self.bad }
+        return Replacement(parent: parent, deletion: deletion, insertion: insertion, prefix: prefix, suffix: suffix,
+                           preview: .init(oldText: oldText, newText: newText))
+    }
+
+    private func revisionText(_ target: Target) -> String {
+        Self.elements(target.node).map { runText($0, name: target.isInsertion ? "t" : "delText") }.joined()
+    }
+
+    private func runText(_ run: XMLElement, name: String) -> String {
+        Self.elements(run).filter { $0.uri == word && $0.localName == name }
+            .map(OOXMLDocumentXML.literalWordText).joined()
+    }
+
+    private func visibleText(_ child: XMLElement) -> String {
+        switch child.localName {
+        case "r": return runText(child, name: "t")
+        case "ins": return Self.elements(child).map { runText($0, name: "t") }.joined()
+        default: return ""
+        }
+    }
+
+    func resolving(_ pair: Replacement, accept: Bool) throws -> Data {
+        try prepareToRewrite()
+        let kept = accept ? pair.insertion : pair.deletion
+        let removed = accept ? pair.deletion : pair.insertion
+        removed.node.detach()
+        try retainRuns(in: kept)
+        let expectedVisible = pair.prefix + (accept ? pair.preview.newText : pair.preview.oldText) + pair.suffix
+        let actual = Self.elements(pair.parent).map(visibleText).joined()
+        guard actual.utf16.elementsEqual(expectedVisible.utf16) else { throw Self.bad }
+        return try serializeVerified()
+    }
+
     func resolving(_ target: Target, accept: Bool) throws -> Data {
-        guard let parent = target.node.parent as? XMLElement,
-              let index = parent.children?.firstIndex(where: { $0 === target.node }) else { throw Self.bad }
-        // Confirm that the serializer can preserve the original document
-        // before any editing. This disallows latent or ambiguous unrelated
-        // whitespace leaves rather than flattening them silently.
+        try prepareToRewrite()
+        if target.isInsertion == accept { try retainRuns(in: target) }
+        else { target.node.detach() }
+        return try serializeVerified()
+    }
+
+    private func prepareToRewrite() throws {
+        // Confirm that literal materialization leaves the original XML
+        // witness unchanged before changing either selected wrapper.
         let originalWitness = try Self.witness(document, word: word)
         try OOXMLDocumentXML.materializeLiteralSpaceNodes(in: document)
         guard try Self.witness(document, word: word) == originalWitness else { throw Self.bad }
+    }
 
-        let keep = target.isInsertion == accept
-        if keep {
-            // Require namespace prefixes for relocated nodes to remain valid.
-            // No imported namespaces are invented except the text name.
-            let runs = Self.elements(target.node)
-            guard runs.allSatisfy({ Self.relocatable($0, word: word) }) else { throw Self.bad }
-            for run in runs {
-                for text in Self.elements(run) where text.localName == "delText" {
-                    let content = OOXMLDocumentXML.literalWordText(in: text)
-                    // Reconstruct rather than renaming a latent literal.
-                    guard let oldName = text.name, let textIndex = run.children?.firstIndex(where: { $0 === text })
-                    else { throw Self.bad }
-                    let name = oldName.replacingOccurrences(of: "delText", with: "t", options: [.anchored, .backwards])
-                    let replacement = XMLElement(name: name, stringValue: content)
-                    replacement.attributes = text.attributes?.compactMap { $0.copy() as? XMLNode }
-                    run.replaceChild(at: textIndex, with: replacement)
-                }
-                run.detach()
+    private func retainRuns(in target: Target) throws {
+        guard let parent = target.node.parent as? XMLElement,
+              let index = parent.children?.firstIndex(where: { $0 === target.node }) else { throw Self.bad }
+        // No imported namespaces are invented except the text name.
+        let runs = Self.elements(target.node)
+        guard runs.allSatisfy({ Self.relocatable($0, word: word) }) else { throw Self.bad }
+        for run in runs {
+            for text in Self.elements(run) where text.localName == "delText" {
+                let content = OOXMLDocumentXML.literalWordText(in: text)
+                // Reconstruct rather than renaming a latent literal.
+                guard let oldName = text.name, let textIndex = run.children?.firstIndex(where: { $0 === text })
+                else { throw Self.bad }
+                let name = oldName.replacingOccurrences(of: "delText", with: "t", options: [.anchored, .backwards])
+                let replacement = XMLElement(name: name, stringValue: content)
+                replacement.attributes = text.attributes?.compactMap { $0.copy() as? XMLNode }
+                run.replaceChild(at: textIndex, with: replacement)
             }
-            target.node.detach()
-            for (offset, run) in runs.enumerated() { parent.insertChild(run, at: index + offset) }
-        } else {
-            target.node.detach()
+            run.detach()
         }
+        target.node.detach()
+        for (offset, run) in runs.enumerated() { parent.insertChild(run, at: index + offset) }
+    }
+
+    private func serializeVerified() throws -> Data {
         let expectation = try Self.witness(document, word: word)
         let result = document.xmlData(options: [.nodePreserveAll])
         let parsed = try Self.parse(result)
@@ -215,13 +311,18 @@ struct InlineReviewRevisions {
             case "proofErr": return elements(child).isEmpty
             case "r": return simpleRun(child, word: word, deleted: false)
             case "ins", "del":
-                let runs = elements(child)
-                return !runs.isEmpty && runs.count <= 128 &&
-                    runs.allSatisfy { simpleRun($0, word: word, deleted: child.localName == "del")
-                        && relocatable($0, word: word) }
+                return simpleRevisionWrapper(child, word: word)
             default: return false
             }
         }
+    }
+
+    static func simpleRevisionWrapper(_ node: XMLElement, word: String) -> Bool {
+        guard node.uri == word, node.localName == "ins" || node.localName == "del" else { return false }
+        let runs = elements(node)
+        return !runs.isEmpty && runs.count <= 128 &&
+            runs.allSatisfy { simpleRun($0, word: word, deleted: node.localName == "del")
+                && relocatable($0, word: word) }
     }
 
     private static func safeParagraphProperties(_ node: XMLElement, word: String, depth: Int) -> Bool {

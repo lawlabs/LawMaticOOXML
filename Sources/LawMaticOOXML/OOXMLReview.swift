@@ -24,6 +24,9 @@ public struct OOXMLReviewItem: Equatable, Sendable, Identifiable {
     /// A visible-text witness for navigation. Compare its UTF-16 units with
     /// the editor paragraph before using either the span or paragraph index.
     public let paragraphText: String?
+    /// Includes exact text and OOXML identity for otherwise writable inline
+    /// revisions. The sidebar excerpt alone cannot distinguish stale tails.
+    let editableRevisionWitness: [UInt8]?
 }
 
 extension OOXMLPackage {
@@ -250,10 +253,21 @@ private struct ReviewReader {
                     ? range : nil
             }
         }
+        let editableRevisionWitness: [UInt8]?
+        if kind == .insertion || kind == .deletion,
+           let parent = node.parent as? XMLElement, parent.uri == word, parent.localName == "p",
+           let body = parent.parent as? XMLElement, body.uri == word, body.localName == "body",
+           InlineReviewRevisions.simpleRevisionWrapper(node, word: word) {
+            // UTF-8 bytes compare exactly, including different Unicode
+            // normalizations that Swift String considers equivalent.
+            editableRevisionWitness = Array(node.xmlString(options: [.nodePreserveAll]).utf8)
+        } else {
+            editableRevisionWitness = nil
+        }
         return OOXMLReviewItem(id: id, kind: kind, author: author.flatMap { $0.isEmpty ? nil : $0 },
             date: date.flatMap { $0.isEmpty ? nil : $0 }, text: text,
             paragraphIndex: paragraph?.index, paragraphOffset: safeSpan?.location, paragraphLength: safeSpan?.length,
-            paragraphText: paragraph?.text)
+            paragraphText: paragraph?.text, editableRevisionWitness: editableRevisionWitness)
     }
 
     private static func revisionKind(_ name: String) -> OOXMLReviewItem.Kind? {
