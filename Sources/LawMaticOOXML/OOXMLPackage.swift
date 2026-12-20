@@ -143,12 +143,13 @@ public struct OOXMLPackage: @unchecked Sendable {
                 return $0 < $1
             }
 
+        let plainParagraphs = document.plainParagraphTexts
         var paragraphStarts: [Int] = []
         var cursor = 0
-        for (index, paragraph) in document.plainParagraphTexts.enumerated() {
+        for (index, paragraph) in plainParagraphs.enumerated() {
             paragraphStarts.append(cursor)
             cursor += (paragraph as NSString).length
-            if index < document.plainParagraphTexts.count - 1 { cursor += 1 }
+            if index < plainParagraphs.count - 1 { cursor += 1 }
         }
 
         var insertions: [(imageIndex: Int, baseLocation: Int, finalLocation: Int)] = []
