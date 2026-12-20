@@ -123,6 +123,52 @@ struct OOXMLTableDraftTests {
         #expect(items.starts(with: ["rFonts", "sz", "szCs", "u"]))
     }
 
+    @Test("Enter keeps new paragraphs in the cell that owns the insertion, including empty cells")
+    func preservesCellOwnershipAtParagraphSeams() throws {
+        let body = NSAttributedString(string: "Before\nAfter")
+        let draft = try OOXMLPackage.tableDraft(from: body, pageLayout: .a4)
+        let created = try draft.insertingTableWithTarget(
+            rows: 1, columns: 2, atEditorUTF16Location: 7, editorText: body.string + "\n"
+        )
+        let blank = try OOXMLPackage(data: created.data)
+        let mainPath = OOXMLPackage.mainDocumentPath
+        let xml = try XMLDocument(data: try #require(blank.parts[mainPath]))
+        let cells = try xml.nodes(forXPath: "//*[local-name()='tc']/*[local-name()='p']").compactMap { $0 as? XMLElement }
+        try #require(cells.count == 2)
+        OOXMLDocumentXML.appendClipboardText("LEFT 👩🏽‍💻", style: .init(isBold: true), to: cells[0])
+        let data = try blank.dataByUpdatingParts(updating: [mainPath: xml.xmlData()])
+        let source = try OOXMLPackage(data: data)
+        let raw = try NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.officeOpenXML],
+                                         documentAttributes: nil)
+        let original = try source.editorProjection(from: raw).attributedString
+        let table = try #require(source.tableCatalog().tables.first)
+        let ranges = table.cells.map { cell -> NSRange? in
+            var result: NSRange?
+            original.enumerateAttribute(.ooxmlTableCellID, in: NSRange(location: 0, length: original.length)) {
+                if $0 as? String == cell.id { result = $1; $2.pointee = true }
+            }
+            return result
+        }
+        let left = try #require(ranges[0]), right = try #require(ranges[1])
+        for (insertion, owning, expected) in [(NSMaxRange(left) - 1, left, [3, 1]), (right.location, right, [1, 3])] {
+            let buffer = NSMutableAttributedString(attributedString: original)
+            buffer.insert(NSAttributedString(string: "\n\n",
+                  attributes: original.attributes(at: owning.location, effectiveRange: nil)), at: insertion)
+            let saved = try OOXMLPackage(data: source.applying(original: .init(attributedString: original),
+                                                              edited: .init(attributedString: buffer)))
+            let result = try #require(saved.tableCatalog().tables.first)
+            #expect(result.cells.map { $0.paragraphIndices.count } == expected)
+            let savedXML = try OOXMLDocumentXML(data: try #require(saved.parts[mainPath]))
+            #expect(savedXML.paragraphTexts.filter { !$0.isEmpty } == ["Before", "LEFT 👩🏽‍💻", "After"])
+            #expect(saved.parts.filter { $0.key != mainPath } == source.parts.filter { $0.key != mainPath })
+        }
+        let unowned = NSMutableAttributedString(attributedString: original)
+        unowned.insert(NSAttributedString(string: "\n"), at: NSMaxRange(left))
+        #expect(throws: OOXMLPackageError.unsupportedParagraphStructureChange) {
+            _ = try source.applying(original: .init(attributedString: original), edited: .init(attributedString: unowned))
+        }
+    }
+
     @Test("Rich content which AppKit could silently flatten is refused")
     func refusesUnsupportedProjection() {
         let highlight = NSAttributedString(string: "text", attributes: [.backgroundColor: NSColor.yellow])

@@ -406,7 +406,7 @@ struct OOXMLDocumentXML {
             let rebuilt = try applyingStructuralParagraphChange(
                 originalParagraphs: originalParagraphs,
                 editedParagraphs: editedParagraphs,
-                editedSnapshot: edited
+                originalSnapshot: original, editedSnapshot: edited
             )
             if !protectedBefore.isEmpty {
                 let after = try PenaltyML.controls(in: PenaltyML.parse(rebuilt)).filter {
@@ -1046,11 +1046,18 @@ struct OOXMLDocumentXML {
     private func applyingStructuralParagraphChange(
         originalParagraphs: [String],
         editedParagraphs: [String],
+        originalSnapshot: OOXMLEditorSnapshot,
         editedSnapshot: OOXMLEditorSnapshot
     ) throws -> Data {
-        let prefixCount = zip(originalParagraphs, editedParagraphs)
-            .prefix { pair in pair.0 == pair.1 }
-            .count
+        let hasOwnership = originalSnapshot.paragraphs.count == originalParagraphs.count
+            && editedSnapshot.paragraphs.count == editedParagraphs.count
+        func sameParagraph(_ old: Int, _ new: Int) -> Bool {
+            Self.sameUTF16(originalParagraphs[old], editedParagraphs[new])
+                && (!hasOwnership || originalSnapshot.paragraphs[old].tableCellID
+                    == editedSnapshot.paragraphs[new].tableCellID)
+        }
+        let prefixCount = (0..<min(originalParagraphs.count, editedParagraphs.count))
+            .prefix { sameParagraph($0, $0) }.count
 
         let maximumSuffix = min(
             originalParagraphs.count - prefixCount,
@@ -1058,8 +1065,8 @@ struct OOXMLDocumentXML {
         )
         var suffixCount = 0
         while suffixCount < maximumSuffix,
-              originalParagraphs[originalParagraphs.count - suffixCount - 1]
-                == editedParagraphs[editedParagraphs.count - suffixCount - 1] {
+              sameParagraph(originalParagraphs.count - suffixCount - 1,
+                            editedParagraphs.count - suffixCount - 1) {
             suffixCount += 1
         }
 
@@ -1073,6 +1080,43 @@ struct OOXMLDocumentXML {
 
         let previous = prefixCount > 0 ? paragraphs[prefixCount - 1] : nil
         let next = oldEnd < paragraphs.count ? paragraphs[oldEnd] : nil
+        var witnessedAnchor: Paragraph?
+        var insertionAfterAnchor = false
+        // Pressing Enter at a cell edge creates a new editor paragraph
+        // without changing either neighbor's text. Only a matching cell
+        // marker attached to each inserted paragraph can resolve that seam.
+        if hasOwnership, affected.isEmpty, prefixCount < newEnd {
+            let insertedOwners = editedSnapshot.paragraphs[prefixCount..<newEnd].map(\.tableCellID)
+            if let owner = insertedOwners.first ?? nil {
+                guard insertedOwners.allSatisfy({ $0 == owner }) else {
+                    throw OOXMLPackageError.unsupportedParagraphStructureChange
+                }
+                if let previous, originalSnapshot.paragraphs[prefixCount - 1].tableCellID == owner {
+                    witnessedAnchor = previous
+                    insertionAfterAnchor = true
+                } else if let next, originalSnapshot.paragraphs[oldEnd].tableCellID == owner {
+                    witnessedAnchor = next
+                }
+                guard let anchor = witnessedAnchor,
+                      anchor.isStructurallySimple, !PenaltyML.protectsSeam(anchor.element),
+                      let cell = anchor.element.parent as? XMLElement, cell.localElementName == "tc",
+                      cell.firstAncestor(localName: "tbl")?.firstAncestor(localName: "tbl") == nil,
+                      cell.directChild(localName: "tcPr")?.directChild(localName: "vMerge") == nil,
+                      let index = cell.indexOfChildIdentical(to: anchor.element) else {
+                    throw OOXMLPackageError.unsupportedParagraphStructureChange
+                }
+                let contextIndex = index + (insertionAfterAnchor ? 1 : 0)
+                for entry in prefixCount..<newEnd {
+                    cell.insertChild(Self.makeParagraph(text: editedParagraphs[entry],
+                        paragraphIndex: entry, snapshot: editedSnapshot, template: anchor),
+                        at: contextIndex + entry - prefixCount)
+                }
+                return document.xmlData(options: [.nodePreserveAll])
+            }
+            guard insertedOwners.allSatisfy({ $0 == nil }) else {
+                throw OOXMLPackageError.unsupportedParagraphStructureChange
+            }
+        }
         let context = try structuralContext(affected: affected, previous: previous, next: next)
 
         let newTexts = Array(editedParagraphs[prefixCount..<newEnd])

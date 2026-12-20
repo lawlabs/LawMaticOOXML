@@ -107,6 +107,9 @@ public struct OOXMLEditorSnapshot: Equatable, @unchecked Sendable {
     public struct Paragraph: Equatable, Sendable {
         public let range: NSRange
         public let style: OOXMLEditorParagraphStyle
+        // Structural ownership, not visible styling. The DOCX projection
+        // assigns this stable ID to every paragraph and terminator in a cell.
+        let tableCellID: String?
     }
 
     public let text: String
@@ -190,7 +193,8 @@ public struct OOXMLEditorSnapshot: Equatable, @unchecked Sendable {
                         },
                         numberingID: attributes[.ooxmlNumberingID] as? Int,
                         numberingLevel: attributes[.ooxmlNumberingLevel] as? Int
-                    )
+                    ),
+                    tableCellID: attributes[.ooxmlTableCellID] as? String
                 )
             )
 
