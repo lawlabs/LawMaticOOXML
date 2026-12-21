@@ -536,13 +536,16 @@ struct OOXMLDocumentXML {
 
             if let editedStyle = edited.paragraphStyle(at: index),
                original.paragraphStyle(at: index) != editedStyle {
+                let preservesTabs = original.paragraphs[safe:index]?.tabParagraphOrigin != nil
+                let addsExplicitTabs = !preservesTabs
+                    && original.paragraphStyle(at:index)?.tabStops != editedStyle.tabStops
                 if var originalStyle = original.paragraphStyle(at: index),
                    originalStyle.alignment != editedStyle.alignment {
                     originalStyle.alignment = editedStyle.alignment
                     if originalStyle == editedStyle {
                         try Self.applyParagraphAlignment(editedStyle.alignment, to: paragraph.element)
                     } else {
-                        paragraph.element.apply(style: editedStyle)
+                        paragraph.element.apply(style: editedStyle, writesNewTabs: addsExplicitTabs)
                     }
                 } else if let originalStyle = original.paragraphStyle(at: index),
                           Self.differsOnlyByNumbering(originalStyle, editedStyle) {
@@ -551,7 +554,7 @@ struct OOXMLDocumentXML {
                         level: editedStyle.numberingLevel
                     )
                 } else {
-                    paragraph.element.apply(style: editedStyle)
+                    paragraph.element.apply(style: editedStyle, writesNewTabs: addsExplicitTabs)
                 }
             }
 
@@ -1051,6 +1054,7 @@ struct OOXMLDocumentXML {
     ) throws -> Data {
         let hasOwnership = originalSnapshot.paragraphs.count == originalParagraphs.count
             && editedSnapshot.paragraphs.count == editedParagraphs.count
+        let hasTabProvenance = originalSnapshot.paragraphs.contains { $0.tabParagraphOrigin != nil }
         func sameParagraph(_ old: Int, _ new: Int) -> Bool {
             Self.sameUTF16(originalParagraphs[old], editedParagraphs[new])
                 && (!hasOwnership || (originalSnapshot.paragraphs[old].tableCellID
@@ -1142,7 +1146,8 @@ struct OOXMLDocumentXML {
                 let contextIndex = index + (insertionAfterAnchor ? 1 : 0)
                 for entry in prefixCount..<newEnd {
                     cell.insertChild(Self.makeParagraph(text: editedParagraphs[entry],
-                        paragraphIndex: entry, snapshot: editedSnapshot, template: anchor),
+                        paragraphIndex: entry, snapshot: editedSnapshot, template: anchor,
+                        retainsAuthoredTabs:hasTabProvenance),
                         at: contextIndex + entry - prefixCount)
                 }
                 return document.xmlData(options: [.nodePreserveAll])
@@ -1156,14 +1161,25 @@ struct OOXMLDocumentXML {
         let newTexts = Array(editedParagraphs[prefixCount..<newEnd])
         var replacements: [XMLElement] = []
         for (offset, text) in newTexts.enumerated() {
-            let template: Paragraph? = if !affected.isEmpty {
-                affected[min(offset, affected.count - 1)]
-            } else {
-                previous ?? next
-            }
             let index = prefixCount + offset
+            let template: Paragraph?
+            if hasOwnership, let origin = editedSnapshot.paragraphs[index].tabParagraphOrigin,
+               originalSnapshot.paragraphs.indices.contains(origin),
+               originalSnapshot.paragraphs[origin].tabParagraphOrigin == origin,
+               (!affected.isEmpty && (prefixCount..<oldEnd).contains(origin)
+                || affected.isEmpty && (origin == prefixCount - 1 || origin == oldEnd)) {
+                // In one Save there can be multiple splits and joins. Do
+                // not assign a generated paragraph the next pPr by index: the
+                // source mark or retained text gives the actual provenance.
+                template = paragraphs[origin]
+            } else if !affected.isEmpty {
+                template = affected[min(offset, affected.count - 1)]
+            } else {
+                template = previous ?? next
+            }
             let replacement = Self.makeParagraph(text: text, paragraphIndex: index,
-                                                 snapshot: editedSnapshot, template: template)
+                                                 snapshot: editedSnapshot, template: template,
+                                                 retainsAuthoredTabs:hasTabProvenance)
             if let template, try sectionEnd(in: template) != nil {
                 if affected.isEmpty {
                     // A plain snapshot cannot tell on which side of a section
@@ -1235,7 +1251,8 @@ struct OOXMLDocumentXML {
         text: String,
         paragraphIndex: Int,
         snapshot: OOXMLEditorSnapshot,
-        template: Paragraph?
+        template: Paragraph?,
+        retainsAuthoredTabs: Bool = true
     ) -> XMLElement {
         let paragraph = XMLElement(name: "w:p")
         if let properties = template?.element.directChild(localName: "pPr")?.copy() as? XMLElement {
@@ -1243,7 +1260,7 @@ struct OOXMLDocumentXML {
         }
 
         if let paragraphStyle = snapshot.paragraphStyle(at: paragraphIndex) {
-            paragraph.apply(style: paragraphStyle)
+            paragraph.apply(style: paragraphStyle, writesNewTabs: !retainsAuthoredTabs)
         }
 
         let paragraphRange = snapshot.paragraphs.indices.contains(paragraphIndex)
@@ -1680,7 +1697,7 @@ private extension XMLElement {
         if enabled { addChild(XMLElement(name: "w:\(localName)")) }
     }
 
-    func apply(style: OOXMLEditorParagraphStyle) {
+    func apply(style: OOXMLEditorParagraphStyle, writesNewTabs: Bool) {
         let properties = ensureChild(qualifiedName: "w:pPr", beforeOtherChildren: true)
 
         applyNumbering(numID: style.numberingID, level: style.numberingLevel)
@@ -1723,25 +1740,23 @@ private extension XMLElement {
             spacing.setWordAttribute("lineRule", value: "auto")
         }
 
-        properties.removeDirectChildren(localName: "tabs")
-        if !style.tabStops.isEmpty {
+        // TextKit's resolved stop list drops leaders and clear and can
+        // include inherited positions. An authored subtree (or witnessed
+        // absence) stays in place. Without provenance, a *new* explicit
+        // attributed-text stop list can still be imported into a new pPr.
+        var generatedNames = ["numPr", "spacing", "ind", "jc"]
+        if writesNewTabs, properties.directChild(localName: "tabs") == nil, !style.tabStops.isEmpty,
+           style.tabStops.map(\.locationPoints) != NSParagraphStyle.default.tabStops.map({ Double($0.location) }) {
             let tabs = properties.ensureChild(qualifiedName: "w:tabs")
             for stop in style.tabStops {
                 let tab = XMLElement(name: "w:tab")
                 tab.setWordAttribute("val", value: stop.alignment.rawValue)
-                tab.setWordAttribute(
-                    "pos",
-                    value: String(Int((stop.locationPoints * 20).rounded()))
-                )
+                tab.setWordAttribute("pos", value: String(Int((stop.locationPoints * 20).rounded())))
                 tabs.addChild(tab)
             }
+            generatedNames.insert("tabs", at:1)
         }
-
-        // We generated these children above. Position just those five in
-        // schema order; leave inherited/opaque siblings and their contents
-        // intact. Without this, a newly typed paragraph could be reopened by
-        // AppKit yet fail Word's schema (for example jc before ind).
-        let regenerated = ["numPr", "tabs", "spacing", "ind", "jc"]
+        let regenerated = generatedNames
             .compactMap { properties.elements(forName: "w:\($0)").first }
         let order = OOXMLParagraphPropertyOrder.names
         for element in regenerated { element.detach() }

@@ -633,6 +633,33 @@ struct OOXMLPackageTests {
         #expect(current.parts["word/settings.xml"] == package.parts["word/settings.xml"])
     }
 
+    @Test("Decimal positions stay exact and distinguishable from right stops without editing the package")
+    func decimalBodyTabPositions() throws {
+        let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let body = """
+        <w:document xmlns:w="\(w)"><w:body>
+        <w:p><w:pPr><w:tabs><w:tab w:val="decimal" w:pos="3599"/></w:tabs></w:pPr><w:r><w:tab/><w:t>12 ₽</w:t></w:r></w:p>
+        <w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="3599"/></w:tabs></w:pPr><w:r><w:tab/><w:t>34 ₽</w:t></w:r></w:p>
+        <w:p><w:pPr><w:tabs><w:tab w:val="decimal" w:pos="3599" w:leader="dot"/></w:tabs></w:pPr><w:r><w:tab/><w:t>56 ₽</w:t></w:r></w:p>
+        <w:sectPr/></w:body></w:document>
+        """
+        let data = try OOXMLPackage.createArchive(parts: [OOXMLPackage.mainDocumentPath: Data(body.utf8)])
+        let package = try OOXMLPackage(data:data)
+        let plain = "\t12 ₽\n\t34 ₽\n\t56 ₽\n"
+        let projection = try package.editorProjection(from:NSAttributedString(string:plain)).attributedString
+        let ns = projection.string as NSString
+        let exact = projection.attribute(.ooxmlDecimalTabStops, at:ns.range(of:"12").location, effectiveRange:nil) as? [Int]
+        #expect(exact == [3599])
+        #expect(projection.attribute(.ooxmlDecimalTabStops,at:ns.range(of:"34").location,effectiveRange:nil) == nil)
+        let dotted = ns.range(of:"56").location
+        #expect(projection.attribute(.ooxmlDecimalTabStops,at:dotted,effectiveRange:nil) as? [Int] == [3599])
+        #expect(projection.attribute(.ooxmlDottedTabStops,at:dotted,effectiveRange:nil) as? [Int] == [3599])
+        #expect(projection.attribute(.ooxmlDottedTabStops,at:ns.range(of:"12").location,effectiveRange:nil) == nil)
+        let snapshot = OOXMLEditorSnapshot(attributedString:projection)
+        #expect(snapshot.text == plain)
+        #expect(try package.applying(original:snapshot,edited:snapshot) == data)
+    }
+
     @Test("Page break before inherits from the implicit style without forcing a blank first page")
     func implicitParagraphPageBreakCascade() throws {
         let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"

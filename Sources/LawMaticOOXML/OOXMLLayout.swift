@@ -183,6 +183,20 @@ public struct OOXMLDocumentLayout: Equatable, Sendable {
 }
 
 public extension NSAttributedString.Key {
+    /// Authored decimal stop locations (signed twips). The app may resolve
+    /// the appropriate terminator only as it lays out a literal Tab.
+    static let ooxmlDecimalTabStops = NSAttributedString.Key("com.lawmatic.ooxml.decimal-tab-stops")
+    /// Authored dotted stop locations for ordinary main-story paragraphs.
+    static let ooxmlDottedTabStops = NSAttributedString.Key("com.lawmatic.ooxml.dotted-tab-stops")
+    /// Background font measurement can resolve the Tab run's actual face
+    /// on the same limited main-story surface as custom leader drawing.
+    static let ooxmlCustomTabBody = NSAttributedString.Key("com.lawmatic.ooxml.custom-tab-body")
+    /// Resolved authored positions only, for the ruler. Never used to save
+    /// paragraph properties or to materialize automatic tab stops.
+    static let ooxmlRulerTabs = NSAttributedString.Key("com.lawmatic.ooxml.ruler-tabs")
+    /// Package-only provenance for structural paragraph edits. It is not
+    /// part of the text or of the resolved paragraph style.
+    static let ooxmlTabParagraphOrigin = NSAttributedString.Key("com.lawmatic.ooxml.tab-paragraph-origin")
     static let ooxmlKeepNext = NSAttributedString.Key("com.lawmatic.ooxml.keep-next")
     static let ooxmlKeepLines = NSAttributedString.Key("com.lawmatic.ooxml.keep-lines")
     static let ooxmlPageBreakBefore = NSAttributedString.Key("com.lawmatic.ooxml.page-break-before")
@@ -455,6 +469,9 @@ enum OOXMLParagraphFormatting {
         let defaultTabInterval = try readDefaultTabInterval(parts["word/settings.xml"])
         let ranges = paragraphRanges(in: attributedString.string)
         guard ranges.count == paragraphElements.count else { return }
+        let hasTabProvenance = styleModel.defaults.tabs != nil
+            || styleModel.styles.values.contains { $0.paragraphValues.tabs != nil }
+            || paragraphElements.contains { $0.lmChild("pPr")?.lmChild("tabs") != nil }
 
         for index in paragraphElements.indices {
             let paragraph = paragraphElements[index]
@@ -495,6 +512,36 @@ enum OOXMLParagraphFormatting {
             apply(values, defaultTabInterval: defaultTabInterval, to: style)
             attributedString.addAttribute(.paragraphStyle, value: style, range: range)
             addStructuralAttributes(values, to: attributedString, range: range)
+            if hasTabProvenance {
+                attributedString.addAttribute(.ooxmlTabParagraphOrigin, value: index, range: range)
+            }
+            // Only project conventional main-story paragraphs; do not make a
+            // literal/synthetic tab in table cells or other nested stories.
+            if paragraph.parent?.lmLocalName == "body", style.textBlocks.isEmpty,
+               let tabs = values.tabs {
+                let effective = tabs.filter { !$0.value.isClear }
+                if !effective.isEmpty {
+                    attributedString.addAttribute(.ooxmlCustomTabBody, value: true, range: range)
+                    let ruler = Dictionary(uniqueKeysWithValues: effective.map {
+                        (Int($0.key), [$0.value.alignment, $0.value.leader ?? ""])
+                    })
+                    attributedString.addAttribute(.ooxmlRulerTabs, value: ruler, range: range)
+                }
+                let decimalPositions = tabs.keys.sorted().filter { position in
+                    guard let tab = tabs[position] else { return false }
+                    return tab.alignment == "decimal" && (tab.leader == nil || tab.leader == "none" || tab.leader == "dot")
+                }
+                if !decimalPositions.isEmpty {
+                    attributedString.addAttribute(.ooxmlDecimalTabStops, value: decimalPositions.map(Int.init), range: range)
+                }
+                let dottedPositions = tabs.keys.sorted().filter { position in
+                    guard let entry = tabs[position] else { return false }
+                    return entry.leader == "dot" && ["left","center","right","decimal"].contains(entry.alignment)
+                }
+                if !dottedPositions.isEmpty {
+                    attributedString.addAttribute(.ooxmlDottedTabStops, value: dottedPositions.map(Int.init), range: range)
+                }
+            }
         }
     }
 

@@ -113,6 +113,10 @@ public struct OOXMLEditorSnapshot: Equatable, @unchecked Sendable {
         // The real projected paragraph mark (LF), never the synthetic page break.
         // Its outgoing section ID distinguishes Enter before the mark from Enter after it.
         let sectionEndID: Int?
+        // The first retained run witnesses the source pPr. Word for Mac's
+        // ordinary Backspace join keeps the leading paragraph's tab format;
+        // the mark is a fallback for an empty paragraph.
+        let tabParagraphOrigin: Int?
     }
 
     public let text: String
@@ -204,6 +208,12 @@ public struct OOXMLEditorSnapshot: Equatable, @unchecked Sendable {
                               source.attribute(.ooxmlSectionBoundary, at: end, effectiveRange: nil) as? Bool == true
                         else { return nil }
                         return source.attribute(.ooxmlSectionIndex, at: end, effectiveRange: nil) as? Int
+                    }(),
+                    tabParagraphOrigin: {
+                        if let origin = attributes[.ooxmlTabParagraphOrigin] as? Int { return origin }
+                        let end = NSMaxRange(range) - 1
+                        guard end >= 0, end < source.length else { return nil }
+                        return source.attribute(.ooxmlTabParagraphOrigin, at: end, effectiveRange: nil) as? Int
                     }()
                 )
             )
