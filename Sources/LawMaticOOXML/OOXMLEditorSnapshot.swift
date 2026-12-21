@@ -110,6 +110,9 @@ public struct OOXMLEditorSnapshot: Equatable, @unchecked Sendable {
         // Structural ownership, not visible styling. The DOCX projection
         // assigns this stable ID to every paragraph and terminator in a cell.
         let tableCellID: String?
+        // The real projected paragraph mark (LF), never the synthetic page break.
+        // Its outgoing section ID distinguishes Enter before the mark from Enter after it.
+        let sectionEndID: Int?
     }
 
     public let text: String
@@ -194,7 +197,14 @@ public struct OOXMLEditorSnapshot: Equatable, @unchecked Sendable {
                         numberingID: attributes[.ooxmlNumberingID] as? Int,
                         numberingLevel: attributes[.ooxmlNumberingLevel] as? Int
                     ),
-                    tableCellID: attributes[.ooxmlTableCellID] as? String
+                    tableCellID: attributes[.ooxmlTableCellID] as? String,
+                    sectionEndID: {
+                        let end = NSMaxRange(range) - 1
+                        guard end >= 0, end < source.length, nsText.character(at: end) == 10,
+                              source.attribute(.ooxmlSectionBoundary, at: end, effectiveRange: nil) as? Bool == true
+                        else { return nil }
+                        return source.attribute(.ooxmlSectionIndex, at: end, effectiveRange: nil) as? Int
+                    }()
                 )
             )
 

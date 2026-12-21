@@ -1053,8 +1053,9 @@ struct OOXMLDocumentXML {
             && editedSnapshot.paragraphs.count == editedParagraphs.count
         func sameParagraph(_ old: Int, _ new: Int) -> Bool {
             Self.sameUTF16(originalParagraphs[old], editedParagraphs[new])
-                && (!hasOwnership || originalSnapshot.paragraphs[old].tableCellID
-                    == editedSnapshot.paragraphs[new].tableCellID)
+                && (!hasOwnership || (originalSnapshot.paragraphs[old].tableCellID
+                    == editedSnapshot.paragraphs[new].tableCellID
+                    && originalSnapshot.paragraphs[old].sectionEndID == editedSnapshot.paragraphs[new].sectionEndID))
         }
         let prefixCount = (0..<min(originalParagraphs.count, editedParagraphs.count))
             .prefix { sameParagraph($0, $0) }.count
@@ -1075,6 +1076,38 @@ struct OOXMLDocumentXML {
         let affected = Array(paragraphs[prefixCount..<oldEnd])
 
         guard affected.allSatisfy({ $0.isStructurallySimple && !PenaltyML.protectsSeam($0.element) }) else {
+            throw OOXMLPackageError.unsafeStructuralParagraphEdit
+        }
+
+        // A paragraph-level sectPr terminates a section: unlike ordinary pPr it
+        // belongs only to its surviving paragraph mark. Never propagate it as a style.
+        func sectionEnd(in paragraph: Paragraph) throws -> XMLElement? {
+            guard let pr = paragraph.element.directChild(localName: "pPr") else { return nil }
+            let ends = (pr.children ?? []).compactMap { $0 as? XMLElement }.filter { $0.localElementName == "sectPr" }
+            guard ends.count <= 1,
+                  ends.allSatisfy({ Self.wordNamespace(of: $0) != nil }),
+                  pr.directChild(localName: "pPrChange") == nil ||
+                    (try? pr.nodes(forXPath: ".//*[local-name()='pPrChange']//*[local-name()='sectPr']").isEmpty) == true
+            else { throw OOXMLPackageError.unsafeStructuralParagraphEdit }
+            return ends.first
+        }
+        let sourceEnds = try affected.enumerated().compactMap { (offset, p) -> (Int, XMLElement)? in
+            try sectionEnd(in: p).map { (prefixCount + offset, $0) }
+        }
+        let marked = hasOwnership ? (prefixCount..<newEnd).compactMap { i in
+            editedSnapshot.paragraphs[i].sectionEndID.map { (i, $0) }
+        } : []
+        var retainedEnd: XMLElement?
+        if let source = sourceEnds.first {
+            // Support splitting and joining plain paragraphs within one section.
+            // A missing/duplicated boundary or an edit spanning the break must not save.
+            guard sourceEnds.count == 1, source.0 == oldEnd - 1,
+                  paragraphs[source.0].element.parent?.localName == "body",
+                  hasOwnership, let id = originalSnapshot.paragraphs[source.0].sectionEndID,
+                  marked.count == 1, marked[0].0 == newEnd - 1, marked[0].1 == id
+            else { throw OOXMLPackageError.unsafeStructuralParagraphEdit }
+            retainedEnd = source.1
+        } else if !marked.isEmpty {
             throw OOXMLPackageError.unsafeStructuralParagraphEdit
         }
 
@@ -1099,6 +1132,7 @@ struct OOXMLDocumentXML {
                 }
                 guard let anchor = witnessedAnchor,
                       anchor.isStructurallySimple, !PenaltyML.protectsSeam(anchor.element),
+                      try sectionEnd(in: anchor) == nil,
                       let cell = anchor.element.parent as? XMLElement, cell.localElementName == "tc",
                       cell.firstAncestor(localName: "tbl")?.firstAncestor(localName: "tbl") == nil,
                       cell.directChild(localName: "tcPr")?.directChild(localName: "vMerge") == nil,
@@ -1127,14 +1161,29 @@ struct OOXMLDocumentXML {
             } else {
                 previous ?? next
             }
-            replacements.append(
-                Self.makeParagraph(
-                    text: text,
-                    paragraphIndex: prefixCount + offset,
-                    snapshot: editedSnapshot,
-                    template: template
-                )
-            )
+            let index = prefixCount + offset
+            let replacement = Self.makeParagraph(text: text, paragraphIndex: index,
+                                                 snapshot: editedSnapshot, template: template)
+            if let template, try sectionEnd(in: template) != nil {
+                if affected.isEmpty {
+                    // A plain snapshot cannot tell on which side of a section
+                    // separator a newly inserted empty paragraph belongs.
+                    let anchorIndex = previous != nil ? prefixCount - 1 : oldEnd
+                    guard hasOwnership, originalSnapshot.paragraphs[anchorIndex].sectionEndID != nil
+                    else { throw OOXMLPackageError.unsafeStructuralParagraphEdit }
+                }
+                replacement.directChild(localName: "pPr")?.directChild(localName: "sectPr")?.detach()
+            }
+            if index == newEnd - 1, let retainedEnd {
+                guard let copy = retainedEnd.copy() as? XMLElement else {
+                    throw OOXMLPackageError.unsafeStructuralParagraphEdit
+                }
+                let pr = replacement.ensureChild(qualifiedName: "w:pPr", beforeOtherChildren: true)
+                // CT_PPr: sectPr follows ordinary properties and precedes pPrChange.
+                if let change = pr.directChild(localName: "pPrChange") { pr.insertChild(copy, at: change.index) }
+                else { pr.addChild(copy) }
+            }
+            replacements.append(replacement)
         }
 
         for paragraph in affected {

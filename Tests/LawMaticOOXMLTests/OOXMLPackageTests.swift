@@ -437,13 +437,13 @@ struct OOXMLPackageTests {
         #expect(updated.compatibilityReport(editorText: "Alpha\nBeta\n").mode == .lossless)
     }
 
-    @Test("Implicit paragraph spacing inherits the declared default style without rewriting DOCX")
+    @Test("Implicit spacing and paragraph keep flags inherit the declared default style without rewriting DOCX")
     func implicitParagraphSpacingCascade() throws {
         let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
         let xml = """
         <w:document xmlns:w="\(w)"><w:body>
         <w:p><w:r><w:t>Implicit</w:t></w:r></w:p>
-        <w:p><w:pPr><w:spacing w:after="0"/></w:pPr><w:r><w:t>ZeroAfter</w:t></w:r></w:p>
+        <w:p><w:pPr><w:keepNext w:val="0"/><w:keepLines w:val="0"/><w:spacing w:after="0"/></w:pPr><w:r><w:t>ZeroAfter</w:t></w:r></w:p>
         <w:p><w:pPr><w:spacing w:before="0" w:line="360" w:lineRule="auto"/></w:pPr><w:r><w:t>DirectLine</w:t></w:r></w:p>
         <w:p><w:pPr><w:pStyle w:val="BodyDefault"/></w:pPr><w:r><w:t>NamedDefault</w:t></w:r></w:p>
         <w:p><w:pPr><w:pStyle w:val="Separate"/></w:pPr><w:r><w:t>SeparateStyle</w:t></w:r></w:p>
@@ -454,7 +454,7 @@ struct OOXMLPackageTests {
           <w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:before="40" w:after="40" w:line="260" w:lineRule="exact"/></w:pPr></w:pPrDefault></w:docDefaults>
           <w:style w:type="paragraph" w:styleId="Base"><w:pPr><w:spacing w:before="120" w:line="320" w:lineRule="exact"/></w:pPr></w:style>
           <w:style w:type="paragraph" w:default="1" w:styleId="BodyDefault"><w:basedOn w:val="Base"/>
-            <w:pPr><w:keepNext/><w:spacing w:after="200"/><w:jc w:val="right"/></w:pPr></w:style>
+            <w:pPr><w:keepNext/><w:keepLines/><w:spacing w:after="200"/><w:jc w:val="right"/></w:pPr></w:style>
           <w:style w:type="paragraph" w:styleId="Separate"/>
         </w:styles>
         """
@@ -478,7 +478,12 @@ struct OOXMLPackageTests {
         #expect(formats.map(\.maximumLineHeight) == [16, 16, 0, 16, 13])
         #expect(formats[2].lineHeightMultiple == 1.5)
         #expect(formats[0].alignment == .left)
-        #expect(projected.attribute(.ooxmlKeepNext, at: starts[0], effectiveRange: nil) == nil)
+        #expect(starts.map {
+            projected.attribute(.ooxmlKeepNext, at: $0, effectiveRange: nil) as? Bool
+        } == [true, false, true, true, nil])
+        #expect(starts.map {
+            projected.attribute(.ooxmlKeepLines, at: $0, effectiveRange: nil) as? Bool
+        } == [true, false, true, true, nil])
 
         let original = OOXMLEditorSnapshot(attributedString: projected)
         #expect(try package.applying(original: original, edited: original) == package.originalData)
@@ -536,10 +541,11 @@ struct OOXMLPackageTests {
         #expect(starts.map {
             projected.attribute(.ooxmlWidowControl, at: $0, effectiveRange: nil) as? Bool
         } == [false, true, false, true])
-        // This change detects the effective widow setting only. It must not
-        // change unrelated implicit style formatting or reinterpret keepNext.
+        // The narrow implicit overlay must not change unrelated formatting.
         #expect((projected.attribute(.paragraphStyle, at: starts[0], effectiveRange: nil) as? NSParagraphStyle)?.alignment == .left)
-        #expect(projected.attribute(.ooxmlKeepNext, at: starts[0], effectiveRange: nil) == nil)
+        #expect(starts.map {
+            projected.attribute(.ooxmlKeepNext, at: $0, effectiveRange: nil) as? Bool
+        } == [true, true, nil, nil])
 
         let original = OOXMLEditorSnapshot(attributedString: projected)
         #expect(try source.applying(original: original, edited: original) == source.originalData)
@@ -552,6 +558,7 @@ struct OOXMLPackageTests {
         let saved = try #require(updated.parts[OOXMLPackage.mainDocumentPath])
         let savedXML = try XMLDocument(data: saved, options: [.nodePreserveAll])
         #expect(try savedXML.nodes(forXPath: "//*[local-name()='p']/*[local-name()='pPr']/*[local-name()='widowControl']").count == 1)
+        #expect(try savedXML.nodes(forXPath: "//*[local-name()='p']/*[local-name()='pPr']/*[local-name()='keepNext']").isEmpty)
     }
 
     @Test("Multiple sections retain independent page geometry and force the next TextKit container")

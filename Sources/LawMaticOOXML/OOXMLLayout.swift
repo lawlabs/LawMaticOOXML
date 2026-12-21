@@ -440,8 +440,8 @@ enum OOXMLParagraphFormatting {
             if let styleID {
                 values.overlay(resolvedStyle(styleID, styles: styleModel.styles, visited: []))
             } else if let implicitStyle {
-                // Resolve only the spacing and existing widow-control behavior
-                // for an implicitly selected paragraph style. Other layout
+                // Resolve spacing and supported pagination rules for an
+                // implicitly selected paragraph style. Other layout
                 // properties keep their previous projection. Direct pPr is
                 // applied afterwards, including explicit zero values.
                 values.overlay(Values(
@@ -449,6 +449,8 @@ enum OOXMLParagraphFormatting {
                     spacingAfterPoints: implicitStyle.spacingAfterPoints,
                     lineValue: implicitStyle.lineValue,
                     lineRule: implicitStyle.lineRule,
+                    keepNext: implicitStyle.keepNext,
+                    keepLines: implicitStyle.keepLines,
                     widowControl: implicitStyle.widowControl
                 ))
             }
