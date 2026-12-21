@@ -561,6 +561,78 @@ struct OOXMLPackageTests {
         #expect(try savedXML.nodes(forXPath: "//*[local-name()='p']/*[local-name()='pPr']/*[local-name()='keepNext']").isEmpty)
     }
 
+    @Test("Custom tabs cascade by exact twip position while clear and automatic spacing stay distinct")
+    func inheritedCustomTabsCascade() throws {
+        let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let body = """
+        <w:document xmlns:w="\(w)"><w:body>
+        <w:p><w:pPr><w:pStyle w:val="Child"/></w:pPr><w:r><w:t>Child</w:t><w:tab/><w:t>A</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="Grandchild"/></w:pPr><w:r><w:t>Grandchild</w:t><w:tab/><w:t>B</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="Grandchild"/><w:tabs>
+          <w:tab w:val="clear" w:pos="1440"/><w:tab w:val="clear" w:pos="2880"/>
+          <w:tab w:val="clear" w:pos="2881"/><w:tab w:val="clear" w:pos="4320"/>
+        </w:tabs></w:pPr><w:r><w:t>Cleared</w:t><w:tab/><w:t>C</w:t></w:r></w:p>
+        <w:p><w:r><w:t>Implicit</w:t><w:tab/><w:t>D</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="Separate"/></w:pPr><w:r><w:t>Separate</w:t><w:tab/><w:t>E</w:t></w:r></w:p>
+        <w:sectPr/></w:body></w:document>
+        """
+        let styles = """
+        <w:styles xmlns:w="\(w)">
+          <w:docDefaults><w:pPrDefault><w:pPr><w:tabs>
+            <w:tab w:val="left" w:pos="1200"/><w:tab w:val="right" w:pos="4320"/>
+          </w:tabs></w:pPr></w:pPrDefault></w:docDefaults>
+          <w:style w:type="paragraph" w:styleId="Base"><w:pPr><w:tabs>
+            <w:tab w:val="left" w:pos="1440"/><w:tab w:val="center" w:pos="2880"/>
+          </w:tabs></w:pPr></w:style>
+          <w:style w:type="paragraph" w:styleId="Child"><w:basedOn w:val="Base"/><w:pPr><w:tabs>
+            <w:tab w:val="clear" w:pos="1200"/><w:tab w:val="right" w:pos="2880"/>
+            <w:tab w:val="left" w:pos="2881"/><w:tab w:val="clear" w:pos="4320"/>
+          </w:tabs></w:pPr></w:style>
+          <w:style w:type="paragraph" w:styleId="Grandchild"><w:basedOn w:val="Child"/><w:pPr><w:tabs>
+            <w:tab w:val="center" w:pos="4320"/>
+          </w:tabs></w:pPr></w:style>
+          <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:basedOn w:val="Child"/></w:style>
+          <w:style w:type="paragraph" w:styleId="Separate"/>
+        </w:styles>
+        """
+        let settings = "<w:settings xmlns:w=\"\(w)\"><w:defaultTabStop w:val=\"360\"/></w:settings>"
+        let main = OOXMLPackage.mainDocumentPath
+        let package = try OOXMLPackage(data: OOXMLPackage.createArchive(parts: [
+            main: Data(body.utf8), "word/styles.xml": Data(styles.utf8), "word/settings.xml": Data(settings.utf8)
+        ]))
+        let plain = "Child\tA\nGrandchild\tB\nCleared\tC\nImplicit\tD\nSeparate\tE\n"
+        let projected = try package.editorProjection(from: NSAttributedString(string: plain)).attributedString
+        let formats = try ["Child", "Grandchild", "Cleared", "Implicit", "Separate"].map { marker in
+            let at = (plain as NSString).range(of: marker).location
+            return try #require(projected.attribute(.paragraphStyle, at: at, effectiveRange: nil) as? NSParagraphStyle)
+        }
+        let positions = formats.map { $0.tabStops.map { Int(($0.location * 20).rounded()) } }
+        let alignments = formats.map { $0.tabStops.map(\.alignment) }
+        #expect(positions == [[1440, 2880, 2881], [1440, 2880, 2881, 4320], [], [1440, 2880, 2881], [1200, 4320]])
+        #expect(alignments == [[.left, .right, .left], [.left, .right, .left, .center], [],
+                               [.left, .right, .left], [.left, .right]])
+        #expect(formats.allSatisfy { $0.defaultTabInterval == 18 })
+        let sources = try package.paragraphTabSources(at: 0...4)
+        #expect(sources.map { $0.effective.keys.sorted().map(Int.init) } == positions)
+        #expect(sources[0].inherited[1200]?.isClear == true && sources[0].direct.isEmpty)
+        #expect(sources[2].direct[4320]?.isClear == true && sources[2].inherited[4320]?.alignment == "center")
+        #expect(sources[3].effective == sources[0].effective && sources[4].effective != sources[0].effective)
+        #expect(try package.paragraphTabSources(at: 5...5).isEmpty)
+        let before = OOXMLEditorSnapshot(attributedString: projected)
+        #expect(before.text == plain)
+        #expect(try package.applying(original: before, edited: before) == package.originalData)
+        let edited = NSMutableAttributedString(attributedString: projected)
+        edited.replaceCharacters(in: NSRange(location: 0, length: 1), with: "c")
+        let current = try OOXMLPackage(data: package.applying(original: before,
+            edited: OOXMLEditorSnapshot(attributedString: edited)))
+        let tabs = "//*[local-name()='pPr']/*[local-name()='tabs']"
+        let oldBody = try XMLDocument(data: try #require(package.parts[main]))
+        let newBody = try XMLDocument(data: try #require(current.parts[main]))
+        #expect(try oldBody.nodes(forXPath: tabs).map(\.xmlString) == newBody.nodes(forXPath: tabs).map(\.xmlString))
+        #expect(current.parts["word/styles.xml"] == package.parts["word/styles.xml"])
+        #expect(current.parts["word/settings.xml"] == package.parts["word/settings.xml"])
+    }
+
     @Test("Page break before inherits from the implicit style without forcing a blank first page")
     func implicitParagraphPageBreakCascade() throws {
         let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"

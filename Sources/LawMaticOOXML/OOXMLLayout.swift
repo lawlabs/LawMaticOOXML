@@ -368,12 +368,32 @@ extension OOXMLPackage {
     }
 }
 
-enum OOXMLParagraphFormatting {
-    private struct TabStop {
-        let alignment: String
-        let positionPoints: Double
-    }
+/// Exact authored custom tab values. Automatic grid stops are not authored
+/// positions. A clear is retained in the direct map, but is never a stop.
+public struct OOXMLCustomTabStop: Equatable, Sendable {
+    public let alignment: String
+    public let leader: String?
+    public var isClear: Bool { alignment == "clear" }
+}
 
+public struct OOXMLParagraphTabSources: Equatable, Sendable {
+    public let inherited: [Int32: OOXMLCustomTabStop]
+    public let direct: [Int32: OOXMLCustomTabStop]
+
+    public var effective: [Int32: OOXMLCustomTabStop] {
+        inherited.merging(direct) { _, moreSpecific in moreSpecific }.filter { !$0.value.isClear }
+    }
+}
+
+public extension OOXMLPackage {
+    /// Uses the same style cascade as document projection. Indices address
+    /// the package's main-story paragraph order, including nested paragraphs.
+    func paragraphTabSources(at indices: ClosedRange<Int>) throws -> [OOXMLParagraphTabSources] {
+        try OOXMLParagraphFormatting.tabSources(parts: parts, at: indices)
+    }
+}
+
+enum OOXMLParagraphFormatting {
     private struct Values {
         var alignment: String?
         var leftPoints: Double?
@@ -383,7 +403,10 @@ enum OOXMLParagraphFormatting {
         var spacingAfterPoints: Double?
         var lineValue: Double?
         var lineRule: String?
-        var tabStops: [TabStop]?
+        // The key is the authored, signed integer twip position. Keep a
+        // removal in this map: a resolved style is still an overlay on
+        // document defaults, not a fully projected paragraph.
+        var tabs: [Int32: OOXMLCustomTabStop]?
         var keepNext: Bool?
         var keepLines: Bool?
         var pageBreakBefore: Bool?
@@ -398,7 +421,9 @@ enum OOXMLParagraphFormatting {
             if let value = other.spacingAfterPoints { spacingAfterPoints = value }
             if let value = other.lineValue { lineValue = value }
             if let value = other.lineRule { lineRule = value }
-            if let value = other.tabStops { tabStops = value }
+            if let changes = other.tabs {
+                tabs = (tabs ?? [:]).merging(changes) { _, moreSpecific in moreSpecific }
+            }
             if let value = other.keepNext { keepNext = value }
             if let value = other.keepLines { keepLines = value }
             if let value = other.pageBreakBefore { pageBreakBefore = value }
@@ -449,6 +474,7 @@ enum OOXMLParagraphFormatting {
                     spacingAfterPoints: implicitStyle.spacingAfterPoints,
                     lineValue: implicitStyle.lineValue,
                     lineRule: implicitStyle.lineRule,
+                    tabs: implicitStyle.tabs,
                     keepNext: implicitStyle.keepNext,
                     keepLines: implicitStyle.keepLines,
                     pageBreakBefore: implicitStyle.pageBreakBefore,
@@ -469,6 +495,22 @@ enum OOXMLParagraphFormatting {
             apply(values, defaultTabInterval: defaultTabInterval, to: style)
             attributedString.addAttribute(.paragraphStyle, value: style, range: range)
             addStructuralAttributes(values, to: attributedString, range: range)
+        }
+    }
+
+    static func tabSources(parts: [String: Data], at indices: ClosedRange<Int>) throws -> [OOXMLParagraphTabSources] {
+        guard let data = parts[OOXMLPackage.mainDocumentPath] else { return [] }
+        let document = try XMLDocument(data: data, options: [.nodePreserveAll, .nodeLoadExternalEntitiesNever])
+        let paragraphs = try document.nodes(forXPath: "//*[local-name()='body']//*[local-name()='p']")
+            .compactMap { $0 as? XMLElement }
+        guard paragraphs.indices.contains(indices.lowerBound), paragraphs.indices.contains(indices.upperBound) else { return [] }
+        let model = try readStyles(parts["word/styles.xml"])
+        return indices.map { index in
+            let props = paragraphs[index].lmChild("pPr")
+            let styleID = props?.lmChild("pStyle")?.lmAttribute("val") ?? model.defaultParagraphStyleID
+            let styleTabs = styleID.flatMap { resolvedStyle($0, styles: model.styles, visited: []).tabs } ?? [:]
+            let inherited = (model.defaults.tabs ?? [:]).merging(styleTabs) { _, moreSpecific in moreSpecific }
+            return OOXMLParagraphTabSources(inherited: inherited, direct: readParagraphValues(props).tabs ?? [:])
         }
     }
 
@@ -542,16 +584,14 @@ enum OOXMLParagraphFormatting {
         }
 
         if let tabs = properties.lmChild("tabs") {
-            result.tabStops = (tabs.children ?? []).compactMap { node in
-                guard let tab = node as? XMLElement,
-                      tab.lmLocalName == "tab",
-                      tab.lmAttribute("val") != "clear",
-                      let position = tab.lmTwipsOptional("pos") else { return nil }
-                return TabStop(
-                    alignment: tab.lmAttribute("val") ?? "left",
-                    positionPoints: position
-                )
+            var changes: [Int32: OOXMLCustomTabStop] = [:]
+            for case let tab as XMLElement in tabs.children ?? [] where tab.lmLocalName == "tab" {
+                guard let raw = tab.lmAttribute("pos"),
+                      let position = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)) else { continue }
+                let alignment = tab.lmAttribute("val") ?? "left"
+                changes[position] = OOXMLCustomTabStop(alignment: alignment, leader: tab.lmAttribute("leader"))
             }
+            result.tabs = changes
         }
 
         result.keepNext = toggleValue(properties.lmChild("keepNext"))
@@ -608,13 +648,14 @@ enum OOXMLParagraphFormatting {
         }
 
         if let interval = defaultTabInterval { style.defaultTabInterval = interval }
-        if let tabs = values.tabStops {
-            style.tabStops = tabs.map {
-                NSTextTab(
-                    textAlignment: textAlignment(for: $0.alignment),
-                    location: $0.positionPoints,
-                    options: [:]
-                )
+        if let tabs = values.tabs {
+            // Clearing every custom stop is an explicit empty projection;
+            // it does not turn off automatic tab stops from settings.xml.
+            if defaultTabInterval == nil { style.defaultTabInterval = 36 }
+            style.tabStops = tabs.keys.sorted().compactMap { position in
+                guard let tab = tabs[position], !tab.isClear else { return nil }
+                return NSTextTab(textAlignment: textAlignment(for: tab.alignment),
+                                 location: Double(position) / 20, options: [:])
             }
         }
     }
