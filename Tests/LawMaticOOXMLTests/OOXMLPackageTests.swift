@@ -561,6 +561,34 @@ struct OOXMLPackageTests {
         #expect(try savedXML.nodes(forXPath: "//*[local-name()='p']/*[local-name()='pPr']/*[local-name()='keepNext']").isEmpty)
     }
 
+    @Test("Page break before inherits from the implicit style without forcing a blank first page")
+    func implicitParagraphPageBreakCascade() throws {
+        let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        let body = """
+        <w:document xmlns:w="\(w)"><w:body>
+        <w:p><w:r><w:t>Start</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pageBreakBefore w:val="0"/></w:pPr><w:r><w:t>Off</w:t></w:r></w:p>
+        <w:p><w:r><w:t>Inherited</w:t></w:r></w:p>
+        <w:p><w:pPr><w:pStyle w:val="NoBreak"/></w:pPr><w:r><w:t>OtherStyle</w:t></w:r></w:p>
+        <w:sectPr/></w:body></w:document>
+        """
+        let styles = """
+        <w:styles xmlns:w="\(w)">
+          <w:style w:type="paragraph" w:default="true" w:styleId="Normal"><w:pPr><w:pageBreakBefore/></w:pPr></w:style>
+          <w:style w:type="paragraph" w:styleId="NoBreak"/>
+        </w:styles>
+        """
+        let package = try OOXMLPackage(data: OOXMLPackage.createArchive(parts: [
+            "word/document.xml": Data(body.utf8), "word/styles.xml": Data(styles.utf8)
+        ]))
+        let plain = "Start\nOff\nInherited\nOtherStyle\n"
+        let projected = try package.editorProjection(from: NSAttributedString(string: plain)).attributedString
+        #expect(projected.string == "Start\nOff\n\u{000C}Inherited\nOtherStyle\n")
+        let snapshot = OOXMLEditorSnapshot(attributedString: projected)
+        #expect(snapshot.text == plain)
+        #expect(try package.applying(original: snapshot, edited: snapshot) == package.originalData)
+    }
+
     @Test("Multiple sections retain independent page geometry and force the next TextKit container")
     func multipleSectionPageLayouts() throws {
         let source = try fixtureDOCXMultipleSections(breakType: "nextPage")

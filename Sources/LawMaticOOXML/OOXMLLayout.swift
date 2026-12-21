@@ -451,6 +451,7 @@ enum OOXMLParagraphFormatting {
                     lineRule: implicitStyle.lineRule,
                     keepNext: implicitStyle.keepNext,
                     keepLines: implicitStyle.keepLines,
+                    pageBreakBefore: implicitStyle.pageBreakBefore,
                     widowControl: implicitStyle.widowControl
                 ))
             }
